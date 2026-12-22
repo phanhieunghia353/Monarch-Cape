@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "monarchcape",
+  "version": "${version}",
+  "name": "Monarch Cape",
+  "description": "A huge physics-driven royal cape: it fans out while you fly, trails behind you on the ground, and drapes over the terrain. Includes live wind controls, custom colors and textures, and poses.",
+  "authors": [
+    "MonarchStudio"
+  ],
+  "license": "MIT",
+  "icon": "assets/monarchcape/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.monarchcape.MonarchCapeClient"
+    ],
+    "modmenu": [
+      "com.monarchcape.compat.ModMenuIntegration"
+    ]
+  },
+  "mixins": [
+    "monarchcape.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
