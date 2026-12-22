@@ -73,6 +73,14 @@ Requires **JDK 25**.
 
 The `.jar` ends up in `build/libs/`. The version is set in `gradle.properties`.
 
+## Use of AI
+
+AI agents helped with parts of this project:
+
+- Building the tools used to test the cape and wind physics
+- Finding and fixing bugs
+- Cleaning up the code
+
 ## License
 
 [MIT](LICENSE)
