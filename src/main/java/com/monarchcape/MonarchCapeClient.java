@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.monarchcape.config.MonarchCapeConfig;
 import com.monarchcape.gui.WindControlScreen;
 import com.monarchcape.physics.CapeSimManager;
+import com.monarchcape.render.CapeRenderType;
 import com.monarchcape.render.MonarchTextureManager;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -28,6 +29,7 @@ public class MonarchCapeClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         MonarchCapeConfig.load();
+        CapeRenderType.register();
         openStudioKey = registerKey("key.monarchcape.open_wind_studio", InputConstants.KEY_K);
         togglePoseKey = registerKey("key.monarchcape.toggle_sky_pose", InputConstants.KEY_V);
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);

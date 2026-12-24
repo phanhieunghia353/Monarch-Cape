@@ -9,23 +9,23 @@ import java.util.Arrays;
  * So each block's surface is extended outwards as a steep ramp: moving a little always changes the height a little.
  *
  * Which surface counts in each column is decided once per tick by walking outwards from the player's feet, stepping up
- * at most {@link #CLIMB}. Columns that cannot be reached that way are walls.
+ * at most {@link #CLIMB}. The cape also lies on whatever it is above already, however high that is for the player.
+ * All other columns are walls.
  */
 final class GroundField {
-    static final double NONE = Double.NEGATIVE_INFINITY;
-
-    /** Looks up the top of the block at a position, or {@link #NONE} if there is nothing solid. */
-    interface BlockTops {
-        double top(int x, int y, int z);
-    }
+    private static final double NONE = BlockTops.NONE;
 
     private static final double CLIMB = 2.1;
     /** Surfaces up to this far above the feet are always reachable: the cape comes down onto them from above. */
     private static final double FEET_REACH = 0.6;
     private static final int MAX_DEPTH = 24;
-    /** Ramp around each block: flat for the first bit, then falling this many blocks per block. */
+    private static final double ROOM_ABOVE = 0.3;
+    /** Ramp around each block: flat for the first bit, then falling at least this many blocks per block. */
     private static final double RAMP_FLAT = 0.07;
     private static final double RAMP_SLOPE = 2.5;
+    private static final double STEEPER = 3.5;
+    /** Next to a drop the ramp gets steeper, to end well before the next block. Drops count up to this depth. */
+    private static final double DEEPEST_RAMP = 14.0;
 
     private int radius = -1;
     private int size;
@@ -35,8 +35,15 @@ final class GroundField {
     private boolean[] uneven = new boolean[0];
     private int[] queue = new int[0];
     private boolean flat = true;
+    private boolean raised;
+    private boolean walls;
 
-    void rebuild(BlockTops tops, double feetX, double feetY, double feetZ, int newRadius) {
+    /** Height of the cape above a column, or NaN if it is not there. */
+    interface Cape {
+        double heightAbove(int x, int z);
+    }
+
+    void rebuild(BlockTops tops, Cape cape, double feetX, double feetY, double feetZ, int newRadius) {
         if (newRadius != radius) {
             radius = newRadius;
             size = radius * 2 + 1;
@@ -55,8 +62,28 @@ final class GroundField {
         double first = findSurface(tops, startX, startZ, minCeiling);
         surface[start] = Double.isNaN(first) ? feetY : first;
         reached[start] = true;
-        int head = 0, tail = 0;
-        queue[tail++] = start;
+        queue[0] = start;
+        spread(tops, minCeiling, 1);
+        raised = false;
+        for (int cell = 0; cell < reached.length; cell++) {
+            double above = reached[cell] ? Double.NaN : cape.heightAbove(minX + cell % size, minZ + cell / size);
+            if (Double.isNaN(above)) {
+                continue;
+            }
+            double found = findSurface(tops, minX + cell % size, minZ + cell / size, above + ROOM_ABOVE);
+            if (!Double.isNaN(found) && found != NONE) {
+                surface[cell] = found;
+                reached[cell] = raised = true;
+                queue[0] = cell;
+                spread(tops, minCeiling, 1);
+            }
+        }
+        findUneven();
+    }
+
+    /** Steps from the columns in the queue to their neighbours, and on from there. */
+    private void spread(BlockTops tops, double minCeiling, int tail) {
+        int head = 0;
         while (head < tail) {
             int cell = queue[head++];
             int cx = cell % size, cz = cell / size;
@@ -74,12 +101,16 @@ final class GroundField {
                 queue[tail++] = next;
             }
         }
+    }
 
+    private void findUneven() {
         flat = true;
+        walls = false;
         for (int z = 0; z < size; z++) {
             for (int x = 0; x < size; x++) {
                 int cell = z * size + x;
                 boolean differs = !reached[cell];
+                walls |= differs;
                 for (int oz = Math.max(0, z - 1); oz <= Math.min(size - 1, z + 1) && !differs; oz++) {
                     for (int ox = Math.max(0, x - 1); ox <= Math.min(size - 1, x + 1); ox++) {
                         int other = oz * size + ox;
@@ -109,13 +140,22 @@ final class GroundField {
         return NONE;
     }
 
+    /** Whether the cape lies on something too high for the player to step onto. */
+    boolean isRaised() {
+        return raised;
+    }
+
     /** True if every column is at the same height, so a plain clamp is enough. */
     boolean isFlat() {
         return flat;
     }
 
-    boolean isWall(double x, double z) {
-        int cx = (int) Math.floor(x) - minX, cz = (int) Math.floor(z) - minZ;
+    boolean hasWalls() {
+        return walls;
+    }
+
+    boolean isWall(int x, int z) {
+        int cx = x - minX, cz = z - minZ;
         return cx >= 0 && cz >= 0 && cx < size && cz < size && !reached[cz * size + cx];
     }
 
@@ -140,7 +180,9 @@ final class GroundField {
                 if (!reached[other] || surface[other] <= best) continue;
                 double dx = ox < 0 ? fx : ox > 0 ? 1.0 - fx : 0.0;
                 double distance = Math.sqrt(dx * dx + dz * dz);
-                best = Math.max(best, surface[other] - RAMP_SLOPE * Math.max(0.0, distance - RAMP_FLAT));
+                double drop = reached[cell] ? Math.min(DEEPEST_RAMP, surface[other] - surface[cell]) : 0.0;
+                double slope = Math.max(RAMP_SLOPE, STEEPER * drop);
+                best = Math.max(best, surface[other] - slope * Math.max(0.0, distance - RAMP_FLAT));
             }
         }
         return best;

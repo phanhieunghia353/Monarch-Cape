@@ -23,6 +23,7 @@ public final class CapeSimManager {
 
     private static final Int2ObjectMap<CapeSimulation> SIMULATIONS = new Int2ObjectOpenHashMap<>();
     private static ClientLevel currentLevel;
+    private static LevelBlockTops currentBlocks;
     private static int offGroundTicks = 0;
     private static int ticksSincePrune = 0;
 
@@ -36,6 +37,11 @@ public final class CapeSimManager {
     public static void clearAll() {
         SIMULATIONS.clear();
         previewSimulation = null;
+    }
+
+    /** The blocks capes collide with, or null while the client is not in a world. */
+    public static BlockTops blocks() {
+        return currentBlocks;
     }
 
     public static void setRenderingPreview(boolean rendering) {
@@ -89,7 +95,11 @@ public final class CapeSimManager {
             return state.isFallFlying;
         }
         return isOffGround(player)
-                && (player.getAbilities().flying || player.isFallFlying() || offGroundTicks >= SKY_MODE_DELAY_TICKS);
+                && opensInAir(player.getAbilities().flying || player.isFallFlying(), offGroundTicks);
+    }
+
+    static boolean opensInAir(boolean flying, int offGroundTicks) {
+        return flying || offGroundTicks >= SKY_MODE_DELAY_TICKS;
     }
 
     /** 0 when not falling, up to 1 at high speed. Only known for the local player. */
@@ -98,8 +108,12 @@ public final class CapeSimManager {
         if (!showsLocalPlayer(state, player) || !isOffGround(player) || player.getAbilities().flying) {
             return 0.0f;
         }
-        double fallSpeed = -player.getDeltaMovement().y;
-        if (fallSpeed <= 0.22 || player.fallDistance <= 1.2f) {
+        return freefallIntensity(-player.getDeltaMovement().y, player.fallDistance);
+    }
+
+    /** @param fallSpeed in blocks per tick */
+    static float freefallIntensity(double fallSpeed, double fallDistance) {
+        if (fallSpeed <= 0.22 || fallDistance <= 1.2f) {
             return 0.0f;
         }
         return (float) Math.min(1.0, (fallSpeed - 0.22) / 0.85);
@@ -130,6 +144,7 @@ public final class CapeSimManager {
 
         if (mc.level != currentLevel) {
             currentLevel = mc.level; // Null after leaving a world, so the old level can be freed
+            currentBlocks = currentLevel == null ? null : new LevelBlockTops(currentLevel);
             clearAll();
         }
         renderingPreview = false; // Safety net in case a preview render was aborted by an exception

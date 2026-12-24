@@ -1,7 +1,7 @@
 package com.monarchcape.physics;
 
 /**
- * Rest shapes of the cape, sculpted in {@code tools/cape_rig_studio.html}.
+ * Rest shapes of the cape, sculpted by hand.
  *
  * Each rig is indexed as {@code [spine][joint]}, with spines running from the right shoulder to the left and joints
  * from the collar to the hem. A joint is {sideways, up, out of the back}, in blocks from the player's feet.
@@ -46,15 +46,6 @@ final class CapeRigs {
             {{ 0.42f, 1.42f, 0.14f}, { 0.57f, 0.58f, 0.27f}, { 1.01f, 0.04f, 2.04f}, { 1.13f, 0.04f, 3.68f}, { 1.43f, 0.04f, 6.61f}}
     };
 
-    /** On the ground with wind from behind: the sides part around the body, the middle hugs the back. */
-    static final float[][][] GROUND_FORWARD = {
-            {{-0.42f, 1.42f, 0.14f}, {-0.59f, 1.38f, -0.22f}, {-1.01f, 1.31f, -1.45f}, {-1.65f, 1.10f, -2.87f}, {-1.99f, 0.80f, -6.29f}},
-            {{-0.21f, 1.43f, 0.15f}, {-0.78f, 0.49f, -0.13f}, {-0.92f, 0.31f, -1.35f}, {-0.92f, 0.16f, -3.95f}, {-1.08f, 0.18f, -7.15f}},
-            {{ 0.00f, 1.44f, 0.15f}, { 0.00f, 1.10f,  0.34f}, { 0.00f, 0.76f,  0.33f}, { 0.00f, 0.41f,  0.29f}, { 0.00f, 0.05f,  0.20f}},
-            {{ 0.21f, 1.43f, 0.15f}, { 0.78f, 0.49f, -0.13f}, { 0.92f, 0.31f, -1.35f}, { 0.92f, 0.16f, -3.95f}, { 1.08f, 0.18f, -7.15f}},
-            {{ 0.42f, 1.42f, 0.14f}, { 0.59f, 1.38f, -0.22f}, { 1.01f, 1.31f, -1.45f}, { 1.65f, 1.10f, -2.87f}, { 1.99f, 0.80f, -6.29f}}
-    };
-
     /** Falling fast: the cape streams above the head. */
     static final float[][][] FREEFALL = {
             {{-0.44f, 1.42f, 0.14f}, {-0.95f, 2.35f, 0.45f}, {-1.55f, 3.55f, 0.78f}, {-2.15f, 4.85f, 1.05f}, {-2.75f, 6.15f, 1.30f}},
@@ -64,5 +55,33 @@ final class CapeRigs {
             {{ 0.44f, 1.42f, 0.14f}, { 0.95f, 2.35f, 0.45f}, { 1.55f, 3.55f, 0.78f}, { 2.15f, 4.85f, 1.05f}, { 2.75f, 6.15f, 1.30f}}
     };
 
+    /**
+     * Falling fast with the cape under the feet. Not sculpted but derived: the soles hold the middle, the air lifts the
+     * rest past the player.
+     */
+    static final float[][][] SLING = {
+            {{-0.44f, 1.42f, 0.14f}, {-1.00f,  0.95f,  0.32f}, {-1.50f,  1.55f, -0.20f}, {-2.30f, 3.30f, -1.05f}, {-2.90f, 5.40f, -1.60f}},
+            {{-0.22f, 1.43f, 0.15f}, {-0.52f,  0.02f,  0.40f}, {-0.58f, -0.02f, -0.46f}, {-1.15f, 1.75f, -1.55f}, {-1.45f, 4.30f, -2.30f}},
+            {{ 0.00f, 1.44f, 0.15f}, { 0.00f, -0.08f,  0.42f}, { 0.00f, -0.10f, -0.52f}, { 0.00f, 1.35f, -1.75f}, { 0.00f, 3.90f, -2.60f}},
+            {{ 0.22f, 1.43f, 0.15f}, { 0.52f,  0.02f,  0.40f}, { 0.58f, -0.02f, -0.46f}, { 1.15f, 1.75f, -1.55f}, { 1.45f, 4.30f, -2.30f}},
+            {{ 0.44f, 1.42f, 0.14f}, { 1.00f,  0.95f,  0.32f}, { 1.50f,  1.55f, -0.20f}, { 2.30f, 3.30f, -1.05f}, { 2.90f, 5.40f, -1.60f}}
+    };
+
+    private static final float[][][][] ALL = {SKY, SKY_CALM, SKY_FORWARD, GROUND, FREEFALL};
+    /** Links near the collar are short, and holding them to that would make the cape stiff in fast turns. */
+    private static final float SHORTEST_LIMIT = 2.1f;
+
     private CapeRigs() {}
+
+    /** Greatest distance between a joint and the one above it in any rig. */
+    static float longestLink(int joint) {
+        float longest = SHORTEST_LIMIT;
+        for (float[][][] rig : ALL) {
+            for (float[][] spine : rig) {
+                float[] a = spine[joint - 1], b = spine[joint];
+                longest = Math.max(longest, (float) Math.hypot(Math.hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2]));
+            }
+        }
+        return longest;
+    }
 }

@@ -44,6 +44,10 @@ final class SkyYawChain {
         }
         float flightYaw = (float) Math.toDegrees(Math.atan2(-velocityX, velocityZ));
         float blend = Mth.clamp((speed - 0.5f) / 6.5f, 0f, 0.72f);
-        return bodyYaw + Mth.degreesDifference(bodyYaw, flightYaw) * blend;
+        float turned = Mth.degreesDifference(bodyYaw, flightYaw);
+        if (Math.abs(turned) > 90f) { // Backwards the cape goes ahead instead of around the player
+            turned -= Math.signum(turned) * 180f;
+        }
+        return bodyYaw + turned * blend * Math.min(1f, Math.abs(90f - Math.abs(turned)) / 20f);
     }
 }

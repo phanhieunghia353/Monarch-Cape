@@ -15,6 +15,17 @@ repositories {
 		name = "Terraformers"
 		url = "https://maven.terraformersmc.com/"
 	}
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = "Modrinth"
+				url = "https://api.modrinth.com/maven"
+			}
+		}
+		filter {
+			includeGroup "maven.modrinth"
+		}
+	}
 }
 
 dependencies {
@@ -24,6 +35,7 @@ dependencies {
 	compileOnly("com.terraformersmc:modmenu:${project.modmenu_version}") {
 		transitive = false
 	}
+	compileOnly "maven.modrinth:iris:${project.iris_version}"
 }
 
 processResources {
