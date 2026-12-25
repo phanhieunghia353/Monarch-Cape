@@ -18,17 +18,37 @@ final class CapeWaves {
     private static final int FLATTENING_PASSES = 4;
     private static final float TIGHTEST_CELL = 0.35f;
     private static final float STEEPEST_WAVE = 0.6f;
+    /** Strength of the air from which on the cape is never quite still. Without any wind it hangs without waves. */
+    private static final float LIGHT_BREEZE = 0.3f;
+
+    /** The folds of every vertex at full height. They stay in their place on the cape. */
+    private static final float[] GATHERED_FOLDS = new float[NODE_COUNT], SAGS = new float[NODE_COUNT];
+
+    static {
+        for (int i = 0; i < NODE_COUNT; i++) {
+            float u = acrossCape(i % COLS), v = (float) (i / COLS) / (ROWS - 1);
+            GATHERED_FOLDS[i] = gatheredFold(u, v);
+            SAGS[i] = sag(u, v);
+        }
+    }
 
     private final CapeSimulation surface;
     private final TerrainCollider terrain;
     private final TrainDetail detail;
     private final float[] offsets = new float[NODE_COUNT];
+    /** From each vertex to the next one across and along the cape. */
+    private final Gaps across = new Gaps(1), along = new Gaps(COLS);
     private float time;
 
     CapeWaves(CapeSimulation surface, TerrainCollider terrain, TrainDetail detail) {
         this.surface = surface;
         this.terrain = terrain;
         this.detail = detail;
+    }
+
+    /** Position of a column, from -0.5 to 0.5. */
+    private static float acrossCape(int col) {
+        return ((float) col / (COLS - 1)) - 0.5f;
     }
 
     void advance(float seconds) {
@@ -42,23 +62,26 @@ final class CapeWaves {
      */
     void add(MonarchCapeConfig cfg, HeavyWind.Seen wind, float strength, float skyBlend, float[] underFeet) {
         float[] rx = surface.rx, ry = surface.ry, rz = surface.rz;
+        // On a smaller cape folds and waves are closer together, so they are lower. On a larger one they lie farther apart
+        float foldHeight = Math.min(1f, cfg.scaleWidth), waveHeight = Math.min(foldHeight, cfg.scaleLength);
         float k1 = cfg.waveFrequency * Mth.TWO_PI, k2 = k1 * 0.72f;
-        float amplitude = cfg.waveAmplitude * (0.25f + strength * 0.75f);
+        float amplitude = waveHeight * cfg.waveAmplitude * (0.25f * ClothMath.smooth(strength / LIGHT_BREEZE) + strength * 0.75f);
         for (int r = 1; r < ROWS; r++) {
             float v = (float) r / (ROWS - 1);
-            float foldDepth = cfg.pleatDepth * (float) Math.sin(Math.min(1.0, v * 1.3) * Math.PI * 0.5) * (0.025f + v * 0.068f);
+            float foldDepth = foldHeight * cfg.pleatDepth * (float) Math.sin(Math.min(1.0, v * 1.3) * Math.PI * 0.5) * (0.025f + v * 0.068f);
+            float reaching = (float) Math.pow(v, 1.35);
             for (int c = 0; c < COLS; c++) {
                 int i = idx(c, r);
-                float u = ((float) c / (COLS - 1)) - 0.5f;
+                float u = acrossCape(c);
 
                 // Cloth lying on the ground barely moves
-                float clearance = Math.max(0f, ry[i] - terrain.heightAt(rx[i], rz[i]));
+                float clearance = Math.max(0f, ry[i] - terrain.drapedHeightAt(rx[i], rz[i]));
                 float freedom = Mth.clamp(0.05f + clearance * 2.0f, 0.05f, 1.0f);
-                float envelope = (float) Math.pow(v, 1.35) * freedom * amplitude;
+                float envelope = reaching * freedom * amplitude;
 
                 float fold = Mth.cos(u * Mth.PI * 14.0f) * foldDepth;
-                fold += detail.gathering[r] * GATHER_DEPTH * gatheredFold(u, v);
-                fold += detail.slack[r] * SLACK_DEPTH * sag(u, v);
+                fold += detail.gathering[r] * foldHeight * GATHER_DEPTH * GATHERED_FOLDS[i];
+                fold += detail.slack[r] * waveHeight * SLACK_DEPTH * SAGS[i];
                 float w1 = Mth.sin(v * k1 - time * 4.4f + Math.abs(u) * 2.4f) * 0.24f;
                 float w2 = Mth.cos(v * k2 - time * 3.1f - u * 3.2f) * 0.13f;
                 float offset = fold + (w1 + w2) * envelope;
@@ -107,40 +130,76 @@ final class CapeWaves {
      * to it. Such a cell would show its inner side, as a dark streak.
      */
     private void flattenWhereTight() {
-        for (int pass = 0; pass < FLATTENING_PASSES; pass++) {
-            for (int r = 1; r < ROWS; r++) {
-                for (int c = 0; c < COLS; c++) {
-                    int i = idx(c, r);
-                    if (c < COLS - 1) {
-                        flatten(i, i + 1);
-                    }
-                    if (r < ROWS - 1) {
-                        flatten(i, i + COLS);
-                    }
+        across.measure(surface);
+        along.measure(surface);
+        boolean changed = true;
+        for (int pass = 0; pass < FLATTENING_PASSES && changed; pass++) {
+            changed = false;
+            for (int i = COLS; i < NODE_COUNT; i++) {
+                if (i % COLS < COLS - 1) {
+                    changed |= flatten(i, across);
+                }
+                if (i < NODE_COUNT - COLS) {
+                    changed |= flatten(i, along);
                 }
             }
         }
     }
 
-    private void flatten(int a, int b) {
-        float x = surface.rx[b] - surface.rx[a], y = surface.ry[b] - surface.ry[a], z = surface.rz[b] - surface.rz[a];
-        float distance = Mth.sqrt(x * x + y * y + z * z);
-        // Where the cloth is bent, its normals run together on one side and leave less room there
-        float left = distance + (offsets[b] * alongNormal(b, x, y, z) - offsets[a] * alongNormal(a, x, y, z)) / Math.max(1.0e-4f, distance);
-        if (left < TIGHTEST_CELL * distance) {
-            float keep = (1f - TIGHTEST_CELL) * distance / Math.max(1.0e-4f, distance - left);
-            offsets[a] *= keep;
-            offsets[b] *= keep;
-        }
-        float step = offsets[b] - offsets[a], steepest = STEEPEST_WAVE * distance;
-        if (Math.abs(step) > steepest) {
+    /** @return whether there was anything to lower */
+    private boolean flatten(int a, Gaps gaps) {
+        int b = a + gaps.next;
+        float room = gaps.room[a];
+        float step = offsets[b] - offsets[a], steepest = STEEPEST_WAVE * room;
+        boolean steep = Math.abs(step) > steepest;
+        if (steep) {
             float excess = 0.5f * (step - Math.signum(step) * steepest);
             offsets[a] += excess;
             offsets[b] -= excess;
         }
+        // Where the cloth is bent or twisted, its normals lead the two vertices different ways. Only drawing them apart does no harm
+        float from = offsets[a], to = offsets[b];
+        float apart = Math.max(0f, to * gaps.leaningNext[a] - from * gaps.leaning[a]);
+        float shift = from * from + to * to - 2f * from * to * gaps.alike[a] - apart * apart;
+        float most = (1f - TIGHTEST_CELL) * room;
+        boolean tight = shift > most * most;
+        if (tight) {
+            float keep = most / Mth.sqrt(shift);
+            offsets[a] *= keep;
+            offsets[b] *= keep;
+        }
+        return tight || steep;
     }
 
-    private float alongNormal(int i, float x, float y, float z) {
-        return surface.nx[i] * x + surface.ny[i] * y + surface.nz[i] * z;
+    /**
+     * How much room there is between neighbouring vertices, how far the normal of each leans that way and how much both normals
+     * are alike. Lowering waves does not change it.
+     */
+    private static final class Gaps {
+        final int next;
+        final float[] room = new float[NODE_COUNT], alike = new float[NODE_COUNT];
+        final float[] leaning = new float[NODE_COUNT], leaningNext = new float[NODE_COUNT];
+
+        /** @param next how many vertices further the neighbour is */
+        Gaps(int next) {
+            this.next = next;
+        }
+
+        /** In a skewed cell the threads are closer together than their vertices. */
+        void measure(CapeSimulation surface) {
+            float[] rx = surface.rx, ry = surface.ry, rz = surface.rz, nx = surface.nx, ny = surface.ny, nz = surface.nz;
+            for (int a = COLS; a < NODE_COUNT - next; a++) {
+                int b = a + next;
+                int before = next == 1 ? ClothGrid.up(a) : ClothGrid.left(a), after = next == 1 ? ClothGrid.down(a) : ClothGrid.right(a);
+                float x = rx[b] - rx[a], y = ry[b] - ry[a], z = rz[b] - rz[a];
+                float distance = Math.max(1.0e-4f, Mth.sqrt(x * x + y * y + z * z));
+                float u = rx[after] - rx[before], v = ry[after] - ry[before], w = rz[after] - rz[before];
+                float skew = (x * u + y * v + z * w) / distance, square = Math.max(1.0e-8f, u * u + v * v + w * w);
+                room[a] = distance * Mth.sqrt(Math.max(0f, 1f - skew * skew / square));
+                leaning[a] = (nx[a] * x + ny[a] * y + nz[a] * z) / distance;
+                leaningNext[a] = (nx[b] * x + ny[b] * y + nz[b] * z) / distance;
+                alike[a] = nx[a] * nx[b] + ny[a] * ny[b] + nz[a] * nz[b];
+            }
+        }
     }
 }

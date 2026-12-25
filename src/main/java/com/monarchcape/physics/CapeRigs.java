@@ -71,15 +71,27 @@ final class CapeRigs {
     /** Links near the collar are short, and holding them to that would make the cape stiff in fast turns. */
     private static final float SHORTEST_LIMIT = 2.1f;
 
+    /** Distance behind the player at which the train gets to the ground. */
+    private static final float HEELS = 0.4f;
+
     private CapeRigs() {}
 
-    /** Greatest distance between a joint and the one above it in any rig. */
-    static float longestLink(int joint) {
-        float longest = SHORTEST_LIMIT;
+    /**
+     * Distance behind the player of a joint of the train. A shorter cape hangs down their back just as far from the heels, and only
+     * what lies on the ground beyond them is shorter. Any closer, the feet would tread on it all the time.
+     */
+    static float behind(float[] joint, float scaleLength) {
+        float back = joint[2];
+        return scaleLength >= 1f ? back * scaleLength : Math.min(back, HEELS) + Math.max(0f, back - HEELS) * scaleLength;
+    }
+
+    /** Greatest distance between a joint and the one above it in any rig, for a cape of a given size. */
+    static float longestLink(int joint, float scaleWidth, float scaleLength) {
+        float longest = SHORTEST_LIMIT * scaleLength;
         for (float[][][] rig : ALL) {
             for (float[][] spine : rig) {
                 float[] a = spine[joint - 1], b = spine[joint];
-                longest = Math.max(longest, (float) Math.hypot(Math.hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2]));
+                longest = Math.max(longest, (float) Math.hypot(Math.hypot(scaleWidth * (a[0] - b[0]), scaleLength * (a[1] - b[1])), scaleLength * (a[2] - b[2])));
             }
         }
         return longest;

@@ -26,6 +26,10 @@ final class GroundField {
     private static final double STEEPER = 3.5;
     /** Next to a drop the ramp gets steeper, to end well before the next block. Drops count up to this depth. */
     private static final double DEEPEST_RAMP = 14.0;
+    /** Depth below the feet at which cloth cannot tell any more how deep it is. */
+    private static final double DEEPEST = 30.0;
+    /** Distance from the edge of the field at which a position still counts as inside. */
+    private static final double EDGE = 1.0e-3;
 
     private int radius = -1;
     private int size;
@@ -33,10 +37,15 @@ final class GroundField {
     private double[] surface = new double[0];
     private boolean[] reached = new boolean[0];
     private boolean[] uneven = new boolean[0];
+    /** Highest surface of each uneven column and those around it. */
+    private double[] highest = new double[0];
     private int[] queue = new int[0];
     private boolean flat = true;
     private boolean raised;
     private boolean walls;
+    /** Height below which no column counts as any deeper. */
+    private double lowest;
+    private final DrapedGround draped = new DrapedGround();
 
     /** Height of the cape above a column, or NaN if it is not there. */
     interface Cape {
@@ -50,6 +59,7 @@ final class GroundField {
             surface = new double[size * size];
             reached = new boolean[size * size];
             uneven = new boolean[size * size];
+            highest = new double[size * size];
             queue = new int[size * size];
         }
         int startX = (int) Math.floor(feetX), startZ = (int) Math.floor(feetZ);
@@ -79,6 +89,10 @@ final class GroundField {
             }
         }
         findUneven();
+        lowest = feetY - DEEPEST;
+        if (!flat) {
+            draped.rebuild(this, minX, minZ, size);
+        }
     }
 
     /** Steps from the columns in the queue to their neighbours, and on from there. */
@@ -91,11 +105,17 @@ final class GroundField {
             for (int side = 0; side < 4; side++) {
                 int nx = cx + (side == 0 ? 1 : side == 1 ? -1 : 0);
                 int nz = cz + (side == 2 ? 1 : side == 3 ? -1 : 0);
-                if (nx < 0 || nz < 0 || nx >= size || nz >= size) continue;
+                if (nx < 0 || nz < 0 || nx >= size || nz >= size) {
+                    continue;
+                }
                 int next = nz * size + nx;
-                if (reached[next]) continue;
+                if (reached[next]) {
+                    continue;
+                }
                 double found = findSurface(tops, minX + nx, minZ + nz, ceiling);
-                if (Double.isNaN(found)) continue; // A wall from here, but maybe not from a higher neighbour
+                if (Double.isNaN(found)) { // A wall from here, but maybe not from a higher neighbour
+                    continue;
+                }
                 surface[next] = found;
                 reached[next] = true;
                 queue[tail++] = next;
@@ -111,15 +131,15 @@ final class GroundField {
                 int cell = z * size + x;
                 boolean differs = !reached[cell];
                 walls |= differs;
-                for (int oz = Math.max(0, z - 1); oz <= Math.min(size - 1, z + 1) && !differs; oz++) {
+                double top = NONE;
+                for (int oz = Math.max(0, z - 1); oz <= Math.min(size - 1, z + 1); oz++) {
                     for (int ox = Math.max(0, x - 1); ox <= Math.min(size - 1, x + 1); ox++) {
                         int other = oz * size + ox;
-                        if (!reached[other] || surface[other] != surface[cell]) {
-                            differs = true;
-                            break;
-                        }
+                        differs |= !reached[other] || surface[other] != surface[cell];
+                        top = reached[other] ? Math.max(top, surface[other]) : top;
                     }
                 }
+                highest[cell] = top;
                 uneven[cell] = differs;
                 flat &= !differs;
             }
@@ -159,25 +179,57 @@ final class GroundField {
         return cx >= 0 && cz >= 0 && cx < size && cz < size && !reached[cz * size + cx];
     }
 
-    /** Continuous ground height at a world position, or NONE. */
-    double heightAt(double x, double z) {
+    /** Height of a column, no lower than {@link #lowest}, or NaN for walls and outside the field. */
+    double surfaceOf(int x, int z) {
+        int cx = x - minX, cz = z - minZ;
+        boolean known = cx >= 0 && cz >= 0 && cx < size && cz < size && reached[cz * size + cx];
+        return known ? Math.max(lowest, surface[cz * size + cx]) : Double.NaN;
+    }
+
+    double lowest() {
+        return lowest;
+    }
+
+    /** Whether a point is close to the side of a block and not above it. */
+    boolean isAtLedge(double x, double y, double z) {
         int cx = (int) Math.floor(x) - minX, cz = (int) Math.floor(z) - minZ;
-        if (cx < 0 || cz < 0 || cx >= size || cz >= size) {
-            return NONE;
-        }
+        return cx >= 0 && cz >= 0 && cx < size && cz < size && uneven[cz * size + cx] && y < highest[cz * size + cx];
+    }
+
+    /** In fast flight the cape can reach beyond the field. There the ground goes on as at its edge. */
+    private double within(double position, int min) {
+        return Math.clamp(position, min + EDGE, min + size - EDGE);
+    }
+
+    /** The height at which a heavy cape comes to lie, see {@link DrapedGround}. */
+    double drapedHeightAt(double x, double z) {
+        return flat ? heightAt(x, z) : draped.heightAt(within(x, minX), within(z, minZ));
+    }
+
+    /** Continuous ground height at a world position, or NONE over a pit. */
+    double heightAt(double x, double z) {
+        x = within(x, minX);
+        z = within(z, minZ);
+        int cx = (int) Math.floor(x) - minX, cz = (int) Math.floor(z) - minZ;
         int cell = cz * size + cx;
         if (!uneven[cell]) {
             return surface[cell];
         }
         double fx = x - minX - cx, fz = z - minZ - cz;
-        double best = NONE;
+        double best = reached[cell] ? surface[cell] : NONE; // Only higher neighbours can add to that
         for (int oz = -1; oz <= 1; oz++) {
-            if (cz + oz < 0 || cz + oz >= size) continue;
+            if (cz + oz < 0 || cz + oz >= size) {
+                continue;
+            }
             double dz = oz < 0 ? fz : oz > 0 ? 1.0 - fz : 0.0;
             for (int ox = -1; ox <= 1; ox++) {
-                if (cx + ox < 0 || cx + ox >= size) continue;
+                if (cx + ox < 0 || cx + ox >= size) {
+                    continue;
+                }
                 int other = cell + oz * size + ox;
-                if (!reached[other] || surface[other] <= best) continue;
+                if (!reached[other] || surface[other] <= best) {
+                    continue;
+                }
                 double dx = ox < 0 ? fx : ox > 0 ? 1.0 - fx : 0.0;
                 double distance = Math.sqrt(dx * dx + dz * dz);
                 double drop = reached[cell] ? Math.min(DEEPEST_RAMP, surface[other] - surface[cell]) : 0.0;

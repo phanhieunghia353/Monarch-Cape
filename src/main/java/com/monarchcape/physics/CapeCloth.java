@@ -7,6 +7,7 @@ import java.util.Arrays;
 import static com.monarchcape.physics.ClothGrid.BELOW_SHOULDERS;
 import static com.monarchcape.physics.ClothGrid.COLS;
 import static com.monarchcape.physics.ClothGrid.COUNT;
+import static com.monarchcape.physics.ClothGrid.ROWS;
 import static com.monarchcape.physics.ClothGrid.down;
 import static com.monarchcape.physics.ClothGrid.left;
 import static com.monarchcape.physics.ClothGrid.right;
@@ -24,6 +25,8 @@ final class CapeCloth {
     private static final float LONGEST_STEP = 1f / 70f;
     private static final int MOST_STEPS = 6;
     private static final int PASSES = 4;
+    /** Passes in which layers of cloth push each other apart. */
+    private static final int LAYER_PASSES = 2;
     /** How fast cloth closes in on its shape: per second for small distances, and at most in blocks per second. */
     private static final float PULL = 7f;
     private static final float FASTEST_PULL = 3.5f;
@@ -35,7 +38,12 @@ final class CapeCloth {
     /** Blocks per second at which cloth sinks that nothing but the cloth above it holds. */
     private static final float SINKING = 3f;
     private static final float SMOOTHING = 0.3f;
+    /** Of cloth that no shape pulls at. Along the cape it is the part of the way to go in a step, across it the weight against staying. */
+    private static final float STIFFNESS = 0.15f;
+    private static final float ROW_STIFFNESS = 4f;
     private static final int ROWS_TURNING_ALONG = 14;
+    /** Blocks per step beyond which cloth is on its way somewhere and does not tremble. */
+    private static final float LARGEST_TREMBLE = 0.03f;
 
     private static final float WIDTH_RATE = 1.6f;
     private static final float MOST_STRETCH = 1.06f;
@@ -49,6 +57,7 @@ final class CapeCloth {
     private static final float SECONDS_TO_FORGET_WAY = 0.3f;
 
     private final ClothGrid grid = new ClothGrid();
+    private final ClothSize size;
     private final PlayerPath player = new PlayerPath();
     private final LayerContact layers = new LayerContact(grid);
     private final GroundContact ground;
@@ -70,6 +79,10 @@ final class CapeCloth {
     private final float[] turnedX = new float[COUNT], turnedZ = new float[COUNT];
     /** How far each vertex is from its shape, or has been moved by contact. */
     private final float[] awayX = new float[COUNT], awayY = new float[COUNT], awayZ = new float[COUNT];
+    /** While a row is straightened, how much of each place comes from the next one. */
+    private final float[] towardsNext = new float[COLS];
+    /** How far each vertex moved in the last step, and how freely it moves, 0 to 1. */
+    private final float[] movedX = new float[COUNT], movedY = new float[COUNT], movedZ = new float[COUNT], freedom = new float[COUNT];
 
     private float lastYaw;
     /** Which way cloth goes around the player: 1 or -1, or 0 while none has to. */
@@ -77,7 +90,8 @@ final class CapeCloth {
     private float sinceBehind;
     private boolean fresh = true;
 
-    CapeCloth(TerrainCollider terrain, BodyShield shield) {
+    CapeCloth(TerrainCollider terrain, BodyShield shield, ClothSize size) {
+        this.size = size;
         ground = new GroundContact(grid, player, terrain);
         walls = new WallContact(grid, player, terrain.walls());
         body = new BodyContact(grid, player, shield, ground, walls);
@@ -120,16 +134,16 @@ final class CapeCloth {
         for (int s = 1; s <= steps; s++) {
             float before = (float) (s - 1) / steps, after = (float) s / steps;
             player.moveTo(before, after);
-            body.moveTo(before, after);
+            body.moveTo(before, after, turn);
             grid.remember();
             pull(after, dt, steps);
             turnWithShoulders(turn);
             smooth(after);
             grid.updateNormals();
-            layers.keepApart(across, along);
-            holdInPlace(dt, steps);
+            layers.beginStep(across, along);
+            holdInPlace();
+            calm();
             loseSpeed(steps / dt);
-            grid.updateNormals();
         }
 
         lastYaw = bodyYaw;
@@ -150,6 +164,7 @@ final class CapeCloth {
         Arrays.fill(vx, 0f);
         Arrays.fill(vy, 0f);
         Arrays.fill(vz, 0f);
+        Arrays.fill(freedom, 1f);
         for (int i = 0; i < COUNT; i++) {
             across[i] = grid.shapeDistance(i, right(i));
             along[i] = grid.shapeDistance(i, down(i));
@@ -169,9 +184,10 @@ final class CapeCloth {
                 across[i] += (width - across[i]) * rate;
                 along[i] += (length - along[i]) * rate;
             }
-            widest[i] = MOST_STRETCH * Math.max(across[i], width);
+            // Always a little longer than in the shape. Without that slack, cloth that has to lead around an edge would tremble
+            widest[i] = MOST_STRETCH * Math.max(width, Math.min(size.widest[i] / MOST_STRETCH, across[i]));
             narrowest[i] = MOST_SQUEEZE * Math.min(across[i], width);
-            longest[i] = MOST_STRETCH * Math.max(along[i], length);
+            longest[i] = MOST_STRETCH * Math.max(length, Math.min(size.longest[i] / MOST_STRETCH, along[i]));
             shortest[i] = MOST_SQUEEZE * Math.min(along[i], length);
         }
     }
@@ -313,7 +329,11 @@ final class CapeCloth {
             awayZ[i] = z[i] - Mth.lerp(t, lastShapeZ[i], shapeZ[i]);
         }
         for (int i = COLS; i < COUNT; i++) {
-            if (walls.isCaught(i) || walls.isCaught(down(i)) || walls.isCaught(left(i)) || walls.isCaught(right(i))) {
+            if (walls.isCaught(i)) {
+                stiffen(i);
+                continue;
+            }
+            if (walls.isCaught(down(i)) || walls.isCaught(left(i)) || walls.isCaught(right(i))) {
                 continue;
             }
             x[i] += SMOOTHING * (0.25f * sumOfNeighbours(awayX, i) - awayX[i]);
@@ -322,39 +342,116 @@ final class CapeCloth {
         }
     }
 
+    /** Cloth that no shape pulls at only has its own stiffness to keep it flat. It moves towards the line between the rows next to it. */
+    private void stiffen(int i) {
+        int up = i - COLS, down = down(i);
+        if (down != i) {
+            x[i] += STIFFNESS * (0.5f * (x[up] + x[down]) - x[i]);
+            y[i] += STIFFNESS * (0.5f * (y[up] + y[down]) - y[i]);
+            z[i] += STIFFNESS * (0.5f * (z[up] + z[down]) - z[i]);
+        }
+    }
+
+    /**
+     * Across the cape, the columns of cloth that is only dragged along keep their order: every row comes to lie on a smooth
+     * curve between the edges of what is caught. Squeezed together at a post, it would crumple into itself otherwise.
+     */
+    private void straightenRows() {
+        if (!walls.arePresent()) {
+            return;
+        }
+        for (int row = ClothGrid.ROWS_ON_SHOULDERS; row < ROWS; row++) {
+            int c = 1;
+            while (c < COLS - 1) {
+                int first = c;
+                while (c < COLS - 1 && walls.isCaught(row * COLS + c)) {
+                    c++;
+                }
+                straighten(x, row * COLS + first, c - first);
+                straighten(y, row * COLS + first, c - first);
+                straighten(z, row * COLS + first, c - first);
+                c++;
+            }
+        }
+    }
+
+    /**
+     * Moves a run of vertices in between their neighbours, all of them at once. The ones before and after it stay, so the row
+     * gets smooth but not narrower.
+     */
+    private void straighten(float[] places, int first, int count) {
+        for (int k = 0; k < count; k++) {
+            float share = ROW_STIFFNESS / (1f + 2f * ROW_STIFFNESS - (k == 0 ? 0f : ROW_STIFFNESS * towardsNext[k - 1]));
+            places[first + k] = share * (places[first + k] / ROW_STIFFNESS + places[first + k - 1]);
+            towardsNext[k] = share;
+        }
+        for (int k = count - 1; k >= 0; k--) {
+            places[first + k] += towardsNext[k] * places[first + k + 1];
+        }
+    }
+
+    /** Friction inside the cloth. What moves to and fro in every step is held back more and more, anything else is free. */
+    private void calm() {
+        for (int i = COLS; i < COUNT; i++) {
+            float dx = x[i] - grid.fromX[i], dy = y[i] - grid.fromY[i], dz = z[i] - grid.fromZ[i];
+            boolean fast = dx * dx + dy * dy + dz * dz > LARGEST_TREMBLE * LARGEST_TREMBLE;
+            boolean trembles = dx * movedX[i] + dy * movedY[i] + dz * movedZ[i] < 0f;
+            freedom[i] = fast ? 1f : trembles ? freedom[i] * 0.5f : Math.min(1f, freedom[i] * 1.1f + 0.01f);
+            movedX[i] = dx;
+            movedY[i] = dy;
+            movedZ[i] = dz;
+            x[i] = grid.fromX[i] + dx * freedom[i];
+            y[i] = grid.fromY[i] + dy * freedom[i];
+            z[i] = grid.fromZ[i] + dz * freedom[i];
+        }
+    }
+
     /** Threads and contact depend on each other, so they take turns. Contact has the last word. */
-    private void holdInPlace(float dt, int steps) {
+    private void holdInPlace() {
         body.findReach();
-        walls.releasePressed();
+        walls.beginStep();
         for (int pass = 1; pass <= PASSES; pass++) {
             holdTogether(pass % 2 == 0);
+            if (pass <= LAYER_PASSES) {
+                layers.keepApart();
+            }
+            straightenRows();
             body.stopEdges();
             walls.stopEdges();
+            ground.stopEdges();
+            walls.dragAlong(longest);
             if (pass < PASSES) {
                 touchAndTakeAlong();
             } else {
-                walls.limitSpeed(dt, steps);
                 touch(true);
+                ground.stopEdges();
             }
         }
     }
 
     private void holdTogether(boolean upwards) {
-        for (int k = 0; k < COUNT; k++) {
-            int i = upwards ? COUNT - 1 - k : k;
-            if (i % COLS < COLS - 1 && i >= COLS) {
-                thread(i, i + 1, narrowest[i], widest[i], 0.5f, 0.5f);
+        for (int k = 0; k < ROWS; k++) {
+            int row = upwards ? ROWS - 1 - k : k;
+            for (int c = 0; c < COLS; c++) {
+                holdTogether(row, upwards ? COLS - 1 - c : c);
             }
-            if (i < COUNT - COLS) {
-                float gives = i < COLS || walls.isCaught(i + COLS) ? 0f : 0.35f;
-                thread(i, i + COLS, shortest[i], longest[i], gives, 1f - gives);
-            }
-            if (i < COUNT - 2 * COLS && i >= COLS) {
-                unbend(i, i + COLS, i + 2 * COLS, along[i] + along[i + COLS]);
-            }
-            if (i % COLS < COLS - 2 && i >= COLS) {
-                unbend(i, i + 1, i + 2, across[i] + across[i + 1]);
-            }
+        }
+    }
+
+    private void holdTogether(int row, int col) {
+        int i = row * COLS + col;
+        if (col < COLS - 1 && row > 0) {
+            thread(i, i + 1, narrowest[i], widest[i], 0.5f, 0.5f);
+        }
+        if (row < ROWS - 1 && !walls.isCaught(i + COLS)) {
+            float gives = row == 0 ? 0f : 0.35f;
+            thread(i, i + COLS, shortest[i], longest[i], gives, 1f - gives);
+        }
+        if (row < ROWS - 2 && row > 0) {
+            unbend(i, i + COLS, i + 2 * COLS, along[i] + along[i + COLS]);
+        }
+        if (col < COLS - 2 && row > 0) {
+            unbend(i, i + 1, i + 2, across[i] + across[i + 1]);
         }
     }
 
@@ -403,12 +500,17 @@ final class CapeCloth {
         System.arraycopy(y, 0, awayY, 0, COUNT);
         System.arraycopy(z, 0, awayZ, 0, COUNT);
         touch(false);
+        int first = COUNT, last = 0;
         for (int i = 0; i < COUNT; i++) {
             awayX[i] = x[i] - awayX[i];
             awayY[i] = y[i] - awayY[i];
             awayZ[i] = z[i] - awayZ[i];
+            if (awayX[i] != 0f || awayY[i] != 0f || awayZ[i] != 0f) {
+                first = Math.min(first, i);
+                last = i;
+            }
         }
-        for (int i = COLS; i < COUNT; i++) {
+        for (int i = Math.max(COLS, first - COLS); i <= Math.min(COUNT - 1, last + COLS); i++) {
             float dx = 0.25f * sumOfNeighbours(awayX, i), dy = 0.25f * sumOfNeighbours(awayY, i), dz = 0.25f * sumOfNeighbours(awayZ, i);
             if (dx * dx + dy * dy + dz * dz > awayX[i] * awayX[i] + awayY[i] * awayY[i] + awayZ[i] * awayZ[i]) {
                 x[i] += dx - awayX[i];
@@ -423,17 +525,15 @@ final class CapeCloth {
         for (int i = COLS; i < COUNT; i++) {
             float dx = x[i] - player.x, dy = y[i] - player.y, dz = z[i] - player.z;
             boolean close = BodyContact.isClose(dx, dy, dz);
+            if (!close && !last && !walls.arePresent()) {
+                continue;
+            }
             walls.stop(i);
             if (close) {
                 body.stop(i, dx, dy, dz);
-            }
-            if (last) {
-                ground.stopAtBlock(i);
-            }
-            if (close) {
                 walls.stop(i);
             }
-            if ((close || last) && ground.keepAbove(i)) {
+            if ((close || last) && ground.keepOut(i)) {
                 walls.stop(i);
             }
         }

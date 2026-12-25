@@ -8,7 +8,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 
-/** Owns one simulation per player and decides who wears a cape and in which state of flight they are. */
+/** Owns one cape per player and decides who wears a cape and in which state of flight they are. */
 public final class CapeSimManager {
     /**
      * How long the player must be off the ground before the cape opens into its sky shape. A flat jump lasts 12 ticks
@@ -20,23 +20,23 @@ public final class CapeSimManager {
     private static final int PREVIEW_IDLE_TICKS = 20;
     /** Player models drawn in menus are not entities in the level and have this id. */
     private static final int MENU_MODEL_ID = 0;
+    private static final double SECONDS_PER_TICK = 0.05;
 
-    private static final Int2ObjectMap<CapeSimulation> SIMULATIONS = new Int2ObjectOpenHashMap<>();
+    private static final Int2ObjectMap<CapeAnimator> ANIMATORS = new Int2ObjectOpenHashMap<>();
     private static ClientLevel currentLevel;
     private static LevelBlockTops currentBlocks;
     private static int offGroundTicks = 0;
     private static int ticksSincePrune = 0;
 
     private static boolean renderingPreview = false;
-    private static CapeSimulation previewSimulation;
-    private static long previewClockStart = 0L;
+    private static CapeAnimator previewAnimator;
     private static int previewIdleTicks = 0;
 
     private CapeSimManager() {}
 
     public static void clearAll() {
-        SIMULATIONS.clear();
-        previewSimulation = null;
+        ANIMATORS.clear();
+        previewAnimator = null;
     }
 
     /** The blocks capes collide with, or null while the client is not in a world. */
@@ -51,27 +51,31 @@ public final class CapeSimManager {
     /**
      * The inventory preview draws the same entity id as the world, but with its own body yaw and an ageInTicks fixed
      * to the end of the tick. Sharing one simulation makes time jump back and forth every frame, so the cape flaps
-     * several times too fast. The preview therefore gets its own simulation and its own clock.
+     * several times too fast. The preview therefore gets its own cape and its own clock.
      */
-    public static CapeSimulation simFor(AvatarRenderState state) {
+    public static CapeAnimator animatorFor(AvatarRenderState state) {
         if (!renderingPreview) {
-            return SIMULATIONS.computeIfAbsent(state.id, id -> new CapeSimulation());
+            return ANIMATORS.computeIfAbsent(state.id, id -> new CapeAnimator());
         }
         previewIdleTicks = 0;
-        if (previewSimulation == null) {
-            previewSimulation = new CapeSimulation();
-            previewClockStart = System.nanoTime();
-            CapeSimulation inWorld = SIMULATIONS.get(state.id);
+        if (previewAnimator == null) {
+            previewAnimator = new CapeAnimator();
+            CapeAnimator inWorld = ANIMATORS.get(state.id);
             if (inWorld != null) {
-                previewSimulation.copyFlightFrom(inWorld);
+                previewAnimator.copyFlightFrom(inWorld);
             }
         }
-        return previewSimulation;
+        return previewAnimator;
     }
 
-    /** Animation clock in ticks: the render state's own in the world, real time in the preview. */
-    public static float clockFor(AvatarRenderState state) {
-        return renderingPreview ? (System.nanoTime() - previewClockStart) / 50_000_000.0f : state.ageInTicks;
+    /** Whether a player is drawn as part of a menu instead of the world. */
+    public static boolean isInMenu(AvatarRenderState state) {
+        return renderingPreview || state.id == MENU_MODEL_ID;
+    }
+
+    /** Time in seconds: the player's own in the world, so that it stops with the game, and real time in menus. */
+    public static double clockFor(AvatarRenderState state) {
+        return isInMenu(state) ? System.nanoTime() * 1.0e-9 : state.ageInTicks * SECONDS_PER_TICK;
     }
 
     public static boolean shouldRenderFor(AvatarRenderState state) {
@@ -148,12 +152,12 @@ public final class CapeSimManager {
             clearAll();
         }
         renderingPreview = false; // Safety net in case a preview render was aborted by an exception
-        if (previewSimulation != null && ++previewIdleTicks >= PREVIEW_IDLE_TICKS) {
-            previewSimulation = null;
+        if (previewAnimator != null && ++previewIdleTicks >= PREVIEW_IDLE_TICKS) {
+            previewAnimator = null;
         }
         if (currentLevel != null && ++ticksSincePrune >= PRUNE_INTERVAL_TICKS) {
             ticksSincePrune = 0;
-            SIMULATIONS.keySet().removeIf(id -> id != MENU_MODEL_ID && currentLevel.getEntity(id) == null);
+            ANIMATORS.keySet().removeIf(id -> id != MENU_MODEL_ID && currentLevel.getEntity(id) == null);
         }
     }
 }

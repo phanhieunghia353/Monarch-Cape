@@ -2,7 +2,7 @@ package com.monarchcape.render;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.monarchcape.physics.BodyShield;
-import com.monarchcape.physics.CapeSimulation;
+import com.monarchcape.physics.CapeAnimator;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.util.Mth;
@@ -21,21 +21,21 @@ public final class CapeFitting {
      *
      * @param root transform from model space to the player's feet
      */
-    public static void anchorToShoulders(CapeSimulation sim, ModelPart body, boolean chestplate, PoseStack root) {
+    public static void anchorToShoulders(CapeAnimator cape, ModelPart body, boolean chestplate, PoseStack root) {
         root.pushPose();
         body.translateAndRotate(root);
         Matrix4f bodyToPlayer = root.last().pose();
-        float halfWidth = Mth.lerp(sim.skyBlend(), 0.42f, 0.48f);
+        float halfWidth = Mth.lerp(cape.skyBlend(), 0.42f, 0.48f);
         float armor = chestplate ? ARMOR_THICKNESS : 0.0f;
 
         Vector3f anchor = new Vector3f();
-        for (int c = 0; c < CapeSimulation.COLS; c++) {
-            float u = ((float) c / (CapeSimulation.COLS - 1)) - 0.5f;
+        for (int c = 0; c < CapeAnimator.COLS; c++) {
+            float u = ((float) c / (CapeAnimator.COLS - 1)) - 0.5f;
             float x = u * (halfWidth * 2.0f);
             float y = -0.015f + Math.abs(u) * 0.035f;
             float z = 0.142f - (0.25f - u * u) * 0.035f + armor;
             bodyToPlayer.transformPosition(x, y, z, anchor);
-            sim.setShoulderAnchor(c, anchor.x, anchor.y, anchor.z);
+            cape.setShoulderAnchor(c, anchor.x, anchor.y, anchor.z);
         }
         root.popPose();
     }

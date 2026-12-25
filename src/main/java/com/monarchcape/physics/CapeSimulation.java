@@ -9,7 +9,6 @@ import java.util.Arrays;
 import static com.monarchcape.physics.CapeRigs.JOINTS;
 import static com.monarchcape.physics.CapeRigs.SPINES;
 import static com.monarchcape.physics.ClothMath.easing;
-import static com.monarchcape.physics.ClothMath.interpolate;
 import static com.monarchcape.physics.ClothMath.newPoints;
 import static com.monarchcape.physics.ClothMath.smooth;
 
@@ -20,20 +19,14 @@ import static com.monarchcape.physics.ClothMath.smooth;
  * the wind. A smooth surface is laid through the bones and waves are added. That is the shape that {@link CapeCloth}
  * follows, which has the last word on where the cape is.
  */
-public class CapeSimulation {
-    public static final int COLS = 33;
-    public static final int ROWS = 37;
-    public static final int NODE_COUNT = COLS * ROWS;
+final class CapeSimulation {
+    static final int COLS = 33;
+    static final int ROWS = 37;
+    static final int NODE_COUNT = COLS * ROWS;
 
     private static final int MIDDLE_SPINE = SPINES / 2;
     private static final int FIRST_ROW_BELOW_HEELS = 11;
-    private static final float SECONDS_PER_TICK = 0.05f;
     private static final float MAX_STEP = 0.05f;
-    private static final float SAME_FRAME = 1.0e-4f;
-    /** If the animation clock stands still this long, time is taken from the system clock instead. */
-    private static final long STALLED_CLOCK_NANOS = 250_000_000L;
-    /** Moving further than this in one frame is a teleport. */
-    private static final double TELEPORT_DISTANCE = 8.0;
     private static final float MAX_SPEED = 28f;
     /** Bones are floats relative to an origin, which follows the player once they are this far away. */
     private static final float REBASE_DISTANCE = 256f;
@@ -54,24 +47,30 @@ public class CapeSimulation {
     private static final float DRAG_UPWARDS = 0.30f;
 
     /** Surface vertices relative to the player's feet, in world axes. */
-    public final float[] rx = new float[NODE_COUNT];
-    public final float[] ry = new float[NODE_COUNT];
-    public final float[] rz = new float[NODE_COUNT];
+    final float[] rx = new float[NODE_COUNT];
+    final float[] ry = new float[NODE_COUNT];
+    final float[] rz = new float[NODE_COUNT];
 
     /** Normals of the outer side. */
-    public final float[] nx = new float[NODE_COUNT];
-    public final float[] ny = new float[NODE_COUNT];
-    public final float[] nz = new float[NODE_COUNT];
+    final float[] nx = new float[NODE_COUNT];
+    final float[] ny = new float[NODE_COUNT];
+    final float[] nz = new float[NODE_COUNT];
 
-    /** Collision against the player's posed body; the render layer fills it in before each step. */
-    public final BodyShield bodyShield = new BodyShield();
+    /** Height of the ground below each vertex, relative to the player; negative infinity if there is none. */
+    final float[] groundBelow = new float[NODE_COUNT];
+
+    /** Collision against the player's posed body, to be filled in before each step. */
+    final BodyShield bodyShield = new BodyShield();
 
     final HeavyWind heavyWind = new HeavyWind();
     private final TerrainCollider terrain = new TerrainCollider();
     private final GroundTrain train = new GroundTrain(this::groundAt, terrain.walls());
+    private final Touchdown touchdown = new Touchdown(terrain);
+    private final LaidLayers layers = new LaidLayers();
+    private final ClothSize size = new ClothSize();
     private final TrainDetail trainDetail = new TrainDetail(train);
     private final CapeWaves waves = new CapeWaves(this, terrain, trainDetail);
-    private final CapeCloth cloth = new CapeCloth(terrain, bodyShield);
+    private final CapeCloth cloth = new CapeCloth(terrain, bodyShield, size);
     private final SkyYawChain skyYaw = new SkyYawChain();
     private final CapeBone[][] bones = new CapeBone[SPINES][JOINTS];
 
@@ -116,10 +115,6 @@ public class CapeSimulation {
     private float pressed = 0f;
     private final float[] underFeet = new float[ROWS];
 
-    private boolean initialized = false;
-    private float lastAgeInTicks;
-    private long lastStepNanos;
-
     /** Where the bones want to be, and the shapes that this is put together from. */
     private final Vector3f[][] shape = newPoints(SPINES, JOINTS), skyShape = newPoints(SPINES, JOINTS), otherShape = newPoints(SPINES, JOINTS);
     private final TurningBlend aheadOrBehind = new TurningBlend(false), groundOrSky = new TurningBlend(true), flyingOrFalling = new TurningBlend(false);
@@ -127,11 +122,12 @@ public class CapeSimulation {
     private final float[] wanted = new float[JOINTS];
 
     private final Vector3f[][] spinePoints = newPoints(SPINES, JOINTS);
-    private final Vector3f[] rowPoints = newPoints(SPINES);
+    private final SpineCurves curves = new SpineCurves();
+    private final Vector3f[] middleSpine = newPoints(JOINTS);
     private final Vector3f point = new Vector3f();
     private final float[] widths = new float[JOINTS];
 
-    public CapeSimulation() {
+    CapeSimulation() {
         for (CapeBone[] spine : bones) {
             for (int j = 0; j < JOINTS; j++) {
                 spine[j] = new CapeBone();
@@ -139,7 +135,7 @@ public class CapeSimulation {
         }
     }
 
-    public static int idx(int col, int row) {
+    static int idx(int col, int row) {
         return row * COLS + col;
     }
 
@@ -149,7 +145,7 @@ public class CapeSimulation {
     }
 
     /** 0 on the ground, 1 in the air, and in between while the cape opens or settles. */
-    public float skyBlend() {
+    float skyBlend() {
         return skyBlend;
     }
 
@@ -161,58 +157,23 @@ public class CapeSimulation {
         freefallBlend = other.freefallBlend;
     }
 
-    public void setShoulderAnchor(int col, float relX, float relY, float relZ) {
-        shoulderX[col] = relX;
-        shoulderY[col] = relY;
-        shoulderZ[col] = relZ;
-    }
-
-    /** True if {@link #update} would advance the cloth for this clock value rather than reuse the current frame. */
-    public boolean needsStep(float ageInTicks) {
-        return !initialized
-                || Math.abs(ageInTicks - lastAgeInTicks) >= SAME_FRAME
-                || System.nanoTime() - lastStepNanos >= STALLED_CLOCK_NANOS;
+    /** Pins the top row to the shoulders, given relative to the player. */
+    void setShoulders(float[] x, float[] y, float[] z) {
+        System.arraycopy(x, 0, shoulderX, 0, COLS);
+        System.arraycopy(y, 0, shoulderY, 0, COLS);
+        System.arraycopy(z, 0, shoulderZ, 0, COLS);
     }
 
     /**
-     * Advances the cape to the given frame. Shader mods submit the same frame several times; repeats do nothing.
+     * Moves the cape on by one step.
      *
      * @param blocks            the blocks to collide with, or null for flat ground
+     * @param frameTime         length of the step in seconds
      * @param airborne          whether the cape should open into its flying shape
      * @param freefallIntensity 0 to 1, how much the cape should stream upwards
      */
-    public void update(
-            BlockTops blocks,
-            double x, double y, double z,
-            float bodyYawDeg,
-            float ageInTicks,
-            boolean airborne,
-            float freefallIntensity
-    ) {
-        if (!initialized) {
-            reset(x, y, z, bodyYawDeg, ageInTicks);
-            return;
-        }
-        if (!needsStep(ageInTicks)) {
-            return;
-        }
-
-        long now = System.nanoTime();
-        float ticks = ageInTicks - lastAgeInTicks;
-        float frameTime = ticks > 0.0f && ticks < 12.0f ? ticks * SECONDS_PER_TICK : (now - lastStepNanos) * 1.0e-9f;
-        lastAgeInTicks = ageInTicks;
-        lastStepNanos = now;
-        if (frameTime <= 0.0002f) {
-            return;
-        }
-
+    void step(BlockTops blocks, double x, double y, double z, float bodyYawDeg, float frameTime, boolean airborne, float freefallIntensity) {
         double movedX = x - previousX, movedY = y - previousY, movedZ = z - previousZ;
-        double movedSquared = movedX * movedX + movedY * movedY + movedZ * movedZ;
-        if (movedSquared > TELEPORT_DISTANCE * TELEPORT_DISTANCE || frameTime > 0.6f) {
-            reset(x, y, z, bodyYawDeg, ageInTicks);
-            return;
-        }
-
         measureVelocity(movedX, movedY, movedZ, frameTime);
         moveTo(x, y, z);
         turnTo(bodyYawDeg);
@@ -220,7 +181,7 @@ public class CapeSimulation {
         MonarchCapeConfig cfg = MonarchCapeConfig.get();
         float dt = Math.min(frameTime, MAX_STEP);
         if (blocks != null) {
-            terrain.scan(blocks, rx, ry, rz, x, y, z, ageInTicks, Math.abs(ticks) < SAME_FRAME, cfg.scaleLength);
+            terrain.scan(blocks, rx, ry, rz, x, y, z, frameTime);
         }
         waves.advance(dt * Math.max(0.15f, cfg.waveSpeed));
 
@@ -236,7 +197,7 @@ public class CapeSimulation {
         // An ordinary jump is over before the air could do much, and the train on the ground does not move with it
         heavyWind.step(cfg, bodyYaw, velocityX, velocityY * skyBlend, velocityZ, dt);
         wind = heavyWind.seenBy(cfg, bodyYaw);
-        train.step(localX, localY, localZ, bodyYaw, cfg.scaleLength, heavyWind, dt);
+        train.step(localX, localY, localZ, bodyYaw, cfg.scaleWidth, cfg.scaleLength, heavyWind, dt);
         pressWithFeet(dt);
         fallingFast = Mth.lerp(easing(12.0f, dt), fallingFast, Mth.clamp((-velocityY - 1.0f) / 7.0f, 0f, 1f));
         liftOff(cfg, dt);
@@ -250,16 +211,13 @@ public class CapeSimulation {
     }
 
     /** Puts the cape in its rest shape, for the first frame and after teleporting. */
-    private void reset(double x, double y, double z, float bodyYawDeg, float ageInTicks) {
+    void reset(double x, double y, double z, float bodyYawDeg) {
         originX = previousX = x;
         originY = previousY = y;
         originZ = previousZ = z;
         localX = localY = localZ = 0f;
         velocityX = velocityY = velocityZ = 0f;
         turnTo(bodyYawDeg);
-        lastAgeInTicks = ageInTicks;
-        lastStepNanos = System.nanoTime();
-        initialized = true;
 
         shapedForAir = skyBlend > 0.5f;
         opened.snapTo(shapedForAir ? 1f : 0f);
@@ -270,11 +228,12 @@ public class CapeSimulation {
         terrain.moveTo(false, x, y, z, skyBlend < 0.5f);
         heavyWind.reset(cfg);
         wind = heavyWind.seenBy(cfg, bodyYaw);
-        train.reset(localX, localY, localZ, bodyYaw, cfg.scaleLength);
+        train.reset(localX, localY, localZ, bodyYaw, cfg.scaleWidth, cfg.scaleLength);
         skyYaw.reset(bodyYaw);
         aheadOrBehind.reset();
         groundOrSky.reset();
         flyingOrFalling.reset();
+        layers.reset();
         computeShape(cfg, MAX_STEP);
         for (int s = 0; s < SPINES; s++) {
             for (int j = 0; j < JOINTS; j++) {
@@ -285,7 +244,7 @@ public class CapeSimulation {
         buildSurface(cfg, 1.0f); // Long enough for the body collision to settle at once
     }
 
-    /** Divides by the real frame time; the clamped step of {@link #update} would overstate the speed under 20 FPS. */
+    /** Divides by the real length of the step. The one that {@link #step} limits would overstate the speed under 20 FPS. */
     private void measureVelocity(double movedX, double movedY, double movedZ, float frameTime) {
         float smoothing = easing(14.0f, frameTime);
         velocityX = Mth.lerp(smoothing, velocityX, Mth.clamp((float) (movedX / frameTime), -MAX_SPEED, MAX_SPEED));
@@ -334,7 +293,7 @@ public class CapeSimulation {
 
     /** Height of the ground in local space, for the train. */
     private float groundAt(float x, float z) {
-        return terrain.heightAt(x - localX, z - localZ) - TerrainCollider.MARGIN + localY;
+        return terrain.drapedHeightAt(x - localX, z - localZ) - TerrainCollider.MARGIN + localY;
     }
 
     /** After landing the train starts out where the cape comes down, as wide as it was in the air. */
@@ -342,12 +301,12 @@ public class CapeSimulation {
         for (int j = 0; j < JOINTS; j++) {
             CapeBone bone = bones[MIDDLE_SPINE][j];
             widths[j] = bones[SPINES - 1][j].distanceTo(bones[0][j]);
-            rowPoints[j].set(bone.x.value, bone.y.value, bone.z.value);
+            middleSpine[j].set(bone.x.value, bone.y.value, bone.z.value);
         }
         CapeBone hem = bones[MIDDLE_SPINE][JOINTS - 1];
         float toTheRight = -towardsLeft(hem.x.value - localX, hem.z.value - localZ);
-        train.reset(localX, localY, localZ, bodyYaw, cfg.scaleLength);
-        train.land(rowPoints, widths, cfg.scaleWidth, heldByFeet || innerSideUp(), heldByFeet ? 0f : toTheRight);
+        train.reset(localX, localY, localZ, bodyYaw, cfg.scaleWidth, cfg.scaleLength);
+        train.land(middleSpine, widths, heldByFeet || innerSideUp(), heldByFeet ? 0f : toTheRight);
     }
 
     /** Whether the wind has blown the cape ahead of the player, like a page that is turned. It then comes down that way. */
@@ -410,7 +369,7 @@ public class CapeSimulation {
         float height = localY - groundAt(localX, localZ);
         float held = 1f - 0.85f * opened.value * Math.min(1f, wind.power());
         for (int j = 0; j < JOINTS; j++) {
-            float length = CapeRigs.GROUND[MIDDLE_SPINE][j][2] * cfg.scaleLength;
+            float length = CapeRigs.behind(CapeRigs.GROUND[MIDDLE_SPINE][j], cfg.scaleLength);
             float off = smooth((height + 1.2f - 0.75f * held * length) / 1.6f);
             lifted[j] = Math.max(lifted[j], Mth.lerp(easing(LIFTING_RATE, dt), lifted[j], off));
         }
@@ -455,9 +414,9 @@ public class CapeSimulation {
                 // Softer towards the hem and the outer edges, so they follow through
                 float stiffness = Mth.lerp(skyBlend, 15.0f - j * 1.9f, 11.5f - j * 1.65f) * (outer ? 0.85f : 1.0f);
                 bone.step(shape[s][j], stiffness, dt);
-                bone.limitDistance(bones[s][j - 1], CapeRigs.longestLink(j) * cfg.scaleLength * MAX_STRETCH);
+                bone.limitDistance(bones[s][j - 1], CapeRigs.longestLink(j, cfg.scaleWidth, cfg.scaleLength) * MAX_STRETCH);
                 if (!shapedForAir) { // In the air the surface is laid over the ground later, see drapeOverGround
-                    bone.keepAbove(terrain.heightAt(bone.x.value - localX, bone.z.value - localZ) + localY);
+                    bone.keepAbove(terrain.drapedHeightAt(bone.x.value - localX, bone.z.value - localZ) + localY);
                 }
             }
         }
@@ -487,8 +446,9 @@ public class CapeSimulation {
         Arrays.fill(wanted, sweepsAhead() * opened.value);
         aheadOrBehind.blend(skyShape, otherShape, wanted, dt);
         slingUnderFeet(cfg);
-        for (int j = 0; j < JOINTS; j++) {
-            wanted[j] = shapedForAir ? lifted[j] : 0f;
+        wanted[0] = shapedForAir ? 1f : 0f;
+        for (int j = 1; j < JOINTS; j++) {
+            wanted[j] = wanted[0] * Math.max(lifted[j], wanted[j - 1] * rolledOver(j));
         }
         groundOrSky.blend(shape, skyShape, wanted, dt);
         for (int s = 0; s < SPINES; s++) {
@@ -500,10 +460,21 @@ public class CapeSimulation {
         flyingOrFalling.blend(shape, otherShape, wanted, dt);
     }
 
+    /**
+     * 0 to 1, whether the air holds a joint the other side up than it lies on the ground. The cape is not twisted by half a turn
+     * from one joint to the next: what has been lifted rolls the rest over.
+     */
+    private float rolledOver(int j) {
+        Vector3f right = shape[0][j], left = shape[SPINES - 1][j], skyRight = skyShape[0][j], skyLeft = skyShape[SPINES - 1][j];
+        float x = left.x - right.x, z = left.z - right.z, skyX = skyLeft.x - skyRight.x, skyZ = skyLeft.z - skyRight.z;
+        float alike = (x * skyX + z * skyZ) / Math.max(1.0e-4f, Mth.sqrt((x * x + z * z) * (skyX * skyX + skyZ * skyZ)));
+        return smooth(-2f * alike);
+    }
+
     /** The train, on the floor or carried by the wind. */
     private void trainTarget(int s, int j, MonarchCapeConfig cfg, Vector3f out) {
         float[] rig = CapeRigs.GROUND[s][j];
-        train.place(rig[0] * cfg.scaleWidth, rig[1], rig[2] * cfg.scaleLength, out);
+        train.place(rig[0] * cfg.scaleWidth, rig[1], CapeRigs.behind(rig, cfg.scaleLength), out);
     }
 
     /** @param forward 0 for the shapes behind the player, 1 for the one that wind from behind blows ahead of them */
@@ -584,16 +555,18 @@ public class CapeSimulation {
         interpolateBones();
         findRowsUnderFeet(cfg, dt);
         trainDetail.addTo(rx, ry, rz, cfg, (1f - skyBlend) * (1f - freefallBlend), dt);
+        drapeOverGround(dt);
         computeNormals(); // Waves use the surface before collision; normals taken after it flip at every block edge
         float blowing = Mth.lerp(skyBlend, Math.min(1.8f, heavyWind.airSpeed() / HeavyWind.WIND_SPEED), wind.power());
         waves.add(cfg, wind, blowing, skyBlend, underFeet);
 
-        drapeOverGround();
         leadPastPlayer();
-        terrain.walls().clear(rx, ry, rz);
+        size.measure(cfg);
+        size.fit(rx, ry, rz);
+        layers.stack(rx, ry, rz, restingDistance(cfg, ROWS - 1) / (ROWS - 1), dt);
+        terrain.clearShape(rx, ry, rz);
         cloth.step(rx, ry, rz, localX, localY, localZ, bodyYaw, !airborne, dt);
-        // The ground goes last because it is always in view
-        terrain.liftOffGround(rx, ry, rz, dt);
+        terrain.findGroundBelow(rx, ry, rz, groundBelow);
         computeNormals();
     }
 
@@ -606,16 +579,7 @@ public class CapeSimulation {
             }
         }
         for (int r = 0; r < ROWS; r++) {
-            for (int s = 0; s < SPINES; s++) {
-                interpolate(spinePoints[s], (float) r / (ROWS - 1), rowPoints[s]);
-            }
-            for (int c = 0; c < COLS; c++) {
-                interpolate(rowPoints, (float) c / (COLS - 1), point);
-                int i = idx(c, r);
-                rx[i] = point.x;
-                ry[i] = point.y;
-                rz[i] = point.z;
-            }
+            curves.layRow(spinePoints, r, rx, ry, rz, idx(0, r));
         }
     }
 
@@ -638,57 +602,19 @@ public class CapeSimulation {
         float position = (float) row / (ROWS - 1) * (JOINTS - 1);
         int j = Math.min((int) position, JOINTS - 2);
         float[][] middle = CapeRigs.GROUND[MIDDLE_SPINE];
-        return Mth.lerp(position - j, middle[j][2], middle[j + 1][2]) * cfg.scaleLength;
+        return Mth.lerp(position - j, CapeRigs.behind(middle[j], cfg.scaleLength), CapeRigs.behind(middle[j + 1], cfg.scaleLength));
     }
 
-    /**
-     * Close above the ground most of the cape would hang below it. What reaches the ground runs on along it, so the cape
-     * keeps its length. Pushing the cloth straight up instead would pile it up in one spot.
-     */
-    private void drapeOverGround() {
+    /** What reaches the ground runs on along it, away from the player. */
+    private void drapeOverGround(float dt) {
         if (skyBlend < 0.01f) {
+            touchdown.reset();
             return;
         }
         float hemYaw = skyYaw.yaw[JOINTS - 1] * Mth.DEG_TO_RAD;
         int hem = idx(COLS / 2, ROWS - 1), middle = idx(COLS / 2, ROWS / 3);
         float awayX = rx[hem] - rx[middle] + 0.5f * Mth.sin(hemYaw), awayZ = rz[hem] - rz[middle] - 0.5f * Mth.cos(hemYaw);
-        float away = Math.max(1.0e-3f, Mth.sqrt(awayX * awayX + awayZ * awayZ));
-        for (int c = 0; c < COLS; c++) {
-            drapeColumn(c, awayX / away, awayZ / away);
-        }
-    }
-
-    /** @param awayX direction in which the cape leads away from the player */
-    private void drapeColumn(int c, float awayX, float awayZ) {
-        float fromX = rx[c], fromY = ry[c], fromZ = rz[c];
-        float x = fromX, y = fromY, z = fromZ;
-        boolean reached = false;
-        for (int r = 1; r < ROWS; r++) {
-            int i = idx(c, r);
-            float dx = rx[i] - fromX, dy = ry[i] - fromY, dz = rz[i] - fromZ;
-            fromX = rx[i];
-            fromY = ry[i];
-            fromZ = rz[i];
-            float floor = terrain.heightAt(x + dx, z + dz);
-            if (!reached && fromY >= floor) {
-                x = fromX;
-                y = fromY;
-                z = fromZ;
-                continue;
-            }
-            reached = true;
-            float length = Mth.sqrt(dx * dx + dy * dy + dz * dz);
-            float alongX = dx + awayX * 0.5f * length, alongZ = dz + awayZ * 0.5f * length;
-            float size = Math.max(1.0e-4f, Mth.sqrt(alongX * alongX + alongZ * alongZ));
-            float down = Mth.clamp(y - Math.max(floor, fromY), -length, length);
-            float flat = Mth.sqrt(length * length - down * down);
-            x += alongX / size * flat;
-            z += alongZ / size * flat;
-            y = Math.max(y - down, terrain.heightAt(x, z));
-            rx[i] = Mth.lerp(skyBlend, rx[i], x);
-            ry[i] = Mth.lerp(skyBlend, ry[i], y);
-            rz[i] = Mth.lerp(skyBlend, rz[i], z);
-        }
+        touchdown.lay(rx, ry, rz, (float) Math.atan2(awayX, -awayZ), skyBlend, dt);
     }
 
     /**

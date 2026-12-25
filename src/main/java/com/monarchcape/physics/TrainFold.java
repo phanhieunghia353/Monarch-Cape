@@ -79,6 +79,9 @@ final class TrainFold {
             float straight = Mth.lerp((float) (i - from) / (to - from), heading[from], heading[to]);
             facing[i] = Mth.lerp(amount, heading[i], straight);
         }
+        for (int i = 1; i < facing.length; i++) {
+            links.turn[i] = facing[i] - facing[i - 1];
+        }
     }
 
     /** Bends the cloth around the fold, in a loop as wide as its stiffness makes it. */

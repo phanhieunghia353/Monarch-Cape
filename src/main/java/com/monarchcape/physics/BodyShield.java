@@ -17,7 +17,6 @@ public final class BodyShield {
     private final Matrix4f[] modelToPart = new Matrix4f[MAX_PARTS];
     private final float[][] halfSize = new float[MAX_PARTS][3];
     private int parts = 0;
-    private boolean active = false;
 
     public BodyShield() {
         for (int i = 0; i < MAX_PARTS; i++) {
@@ -29,7 +28,6 @@ public final class BodyShield {
     public void begin(Matrix4f originToModel) {
         this.originToModel.set(originToModel);
         parts = 0;
-        active = true;
     }
 
     /** Adds one posed body part. The box is in model pixels (1/16) local to the part, as in the vanilla player mesh. */
@@ -44,8 +42,31 @@ public final class BodyShield {
         half[2] = (z1 - z0) / 32f + inflate / 16f;
     }
 
+    /**
+     * Takes over the pose of a body that goes on moving as it did from one pose to another.
+     *
+     * @param t    0 for the first pose, 1 for the second, or more to go on beyond it
+     * @param turn how far the whole body has turned since the second pose, in radians of the player's yaw
+     */
+    void follow(BodyShield from, BodyShield to, float t, float turn) {
+        set(to);
+        originToModel.rotateY(turn);
+        for (int p = 0; p < parts && from.parts == parts; p++) {
+            from.modelToPart[p].lerp(to.modelToPart[p], t, modelToPart[p]);
+        }
+    }
+
+    void set(BodyShield other) {
+        originToModel.set(other.originToModel);
+        parts = other.parts;
+        for (int p = 0; p < parts; p++) {
+            modelToPart[p].set(other.modelToPart[p]);
+            System.arraycopy(other.halfSize[p], 0, halfSize[p], 0, 3);
+        }
+    }
+
     int parts() {
-        return active ? parts : 0;
+        return parts;
     }
 
     /** Matrix from positions relative to the player to those of a part, whose box is centred on 0. */

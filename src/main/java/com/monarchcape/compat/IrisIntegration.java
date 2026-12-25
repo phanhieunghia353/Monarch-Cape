@@ -1,24 +1,39 @@
 package com.monarchcape.compat;
 
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import net.irisshaders.iris.api.v0.IrisApi;
-import net.irisshaders.iris.api.v0.IrisProgram;
-import net.irisshaders.iris.api.v0.IrisShadowProgram;
+import net.fabricmc.loader.api.FabricLoader;
+import net.irisshaders.iris.uniforms.CapturedRenderingState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-/** Only touch this class when Iris is installed. */
+/** What shader packs are told about the cape. Works without Iris as well. */
 public final class IrisIntegration {
+    private static final Logger LOGGER = LoggerFactory.getLogger("monarchcape");
+
+    private static boolean available = FabricLoader.getInstance().isModLoaded("iris");
+
     private IrisIntegration() {}
 
-    /** Whether the scene is being drawn with a shader pack, not counting its shadow pass. */
-    public static boolean isShadingWithPack() {
-        IrisApi iris = IrisApi.getInstance();
-        return iris.isShaderPackInUse() && !iris.isRenderingShadowPass();
+    /** The entity, block entity and item that are being submitted, as Iris stores them with every vertex of an entity. */
+    public static long entityIds() {
+        if (!available) {
+            return 0L;
+        }
+        try {
+            return IrisState.entityIds();
+        } catch (LinkageError e) {
+            LOGGER.warn("This version of Iris does not tell which entity is being drawn, shader packs will not recognize the cape", e);
+            available = false;
+            return 0L;
+        }
     }
 
-    /** Tells shader packs to draw a custom pipeline like any other entity. */
-    public static void drawAsEntity(RenderPipeline pipeline) {
-        IrisApi iris = IrisApi.getInstance();
-        iris.assignPipeline(pipeline, IrisProgram.ENTITIES);
-        iris.assignPipelineShadow(pipeline, IrisShadowProgram.SHADOW_ENTITIES);
+    /** Only loaded when Iris is installed. */
+    private static final class IrisState {
+        static long entityIds() {
+            CapturedRenderingState state = CapturedRenderingState.INSTANCE;
+            return state.getCurrentRenderedEntity() & 0xFFFFL
+                    | (state.getCurrentRenderedBlockEntity() & 0xFFFFL) << 16
+                    | (state.getCurrentRenderedItem() & 0xFFFFL) << 32;
+        }
     }
 }

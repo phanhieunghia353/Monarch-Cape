@@ -15,11 +15,8 @@ import static com.monarchcape.physics.ClothGrid.ROWS;
 final class WallContact {
     private static final float ROOM = 0.05f;
     private static final float NEAR = 0.4f;
-    /** Cloth closer to its shape than this is not caught behind a wall. */
-    private static final float CAUGHT = 0.25f;
-    /** Blocks per second that tension can move cloth, and how much of the player's speed comes on top. */
-    private static final float FASTEST_DRAG = 8f;
-    private static final float DRAG_BY_PLAYER = 1.4f;
+    /** How far cloth below shoulders that are in a wall comes out of it, for each block that it hangs down. */
+    private static final float LEAVING = 0.5f;
 
     private final ClothGrid grid;
     private final PlayerPath player;
@@ -27,10 +24,12 @@ final class WallContact {
     private final float[] x, y, z;
     /** First row of every column that is caught behind a wall. */
     private final int[] caught = new int[COLS];
+    /** Where each vertex comes from: its place before the step, or where the cloth above it has drawn it since. */
+    private final float[] cameFromX = new float[COUNT], cameFromZ = new float[COUNT];
     /** Direction towards the wall that presses each vertex against the player, and whether it did in this step. */
     private final float[] pressedX = new float[COUNT], pressedZ = new float[COUNT];
     private final boolean[] pressed = new boolean[COUNT];
-    private final Vector3f point = new Vector3f();
+    private final Vector3f point = new Vector3f(), from = new Vector3f(), leader = new Vector3f();
 
     WallContact(ClothGrid grid, PlayerPath player, WallCollider walls) {
         this.grid = grid;
@@ -43,7 +42,7 @@ final class WallContact {
 
     /**
      * Cloth that a wall separates from its shape cannot be drawn there. From that row on down it is only dragged along by the
-     * cloth above it, which pulls it around the wall and off.
+     * cloth above it, see {@link #dragAlong}.
      */
     void findCaught() {
         Arrays.fill(caught, ROWS);
@@ -64,26 +63,82 @@ final class WallContact {
     }
 
     private boolean isBehindWall(int i) {
-        float away = Mth.square(grid.shapeX[i] - x[i]) + Mth.square(grid.shapeZ[i] - z[i]);
-        return away > CAUGHT * CAUGHT && walls.isBetween(x[i] - player.endX, y[i] - player.endY, z[i] - player.endZ,
+        return !goesWithShoulders(i) && walls.isBetween(x[i] - player.endX, y[i] - player.endY, z[i] - player.endZ,
                 grid.shapeX[i] - player.endX, grid.shapeY[i] - player.endY, grid.shapeZ[i] - player.endZ);
+    }
+
+    /**
+     * Shoulders are wider than the space that a player takes up, so next to a wall the collar gets into it. The cloth on them and
+     * what hangs from there goes along. Stopped by the wall, it would stay behind on the other side.
+     */
+    boolean goesWithShoulders(int i) {
+        int above = i - COLS;
+        return i < BELOW_SHOULDERS || walls.present() && walls.isInside(x[above] - player.endX, y[above] - player.endY, z[above] - player.endZ);
     }
 
     boolean isCaught(int i) {
         return i / COLS >= caught[i % COLS];
     }
 
-    /** Stops a vertex. The collar and the rows next to it go where the shoulders go. */
+    boolean arePresent() {
+        return walls.present();
+    }
+
+    /** Forgets what pressed cloth in the last step and where it was drawn to. */
+    void beginStep() {
+        System.arraycopy(grid.fromX, 0, cameFromX, 0, COUNT);
+        System.arraycopy(grid.fromZ, 0, cameFromZ, 0, COUNT);
+        for (int i = 0; i < COUNT; i++) {
+            if (!pressed[i]) { // Neither at a wall nor in the player
+                pressedX[i] = pressedZ[i] = 0f;
+            }
+            pressed[i] = false;
+        }
+    }
+
+    /**
+     * Cloth behind a wall comes along like a rope, on the way that the cloth above it has taken: around the corner, never
+     * through, and as fast as it is pulled. Everywhere else threads give at both ends; here that would only stretch them.
+     *
+     * @param longest the most that the thread from each vertex to the next row can measure
+     */
+    void dragAlong(float[] longest) {
+        if (!walls.present()) {
+            return;
+        }
+        for (int i = BELOW_SHOULDERS; i < COUNT; i++) {
+            int above = i - COLS;
+            point.set(x[i] - player.endX, y[i] - player.endY, z[i] - player.endZ);
+            leader.set(x[above] - player.endX, y[above] - player.endY, z[above] - player.endZ);
+            if (isCaught(i) || !goesWithShoulders(i) && walls.isBetween(point.x, point.y, point.z, leader.x, leader.y, leader.z)) {
+                follow(i, longest[above]);
+            }
+        }
+    }
+
+    /** Draws the vertex at {@link #point} after its {@link #leader}. From then on a wall stops it at the side it was drawn to. */
+    private void follow(int i, float longest) {
+        from.set(cameFromX[i] - player.endX, 0f, cameFromZ[i] - player.endZ);
+        if (walls.drawAfter(point, from, leader, longest, ROOM)) {
+            x[i] = point.x + player.endX;
+            y[i] = point.y + player.endY;
+            z[i] = point.z + player.endZ;
+        }
+        cameFromX[i] = from.x + player.endX;
+        cameFromZ[i] = from.z + player.endZ;
+    }
+
+    /** Stops a vertex, unless it is on the shoulders. */
     void stop(int i) {
         if (!walls.present() || i < BELOW_SHOULDERS) {
             return;
         }
-        float fromX = grid.fromX[i] - player.endX, fromZ = grid.fromZ[i] - player.endZ;
         point.set(x[i] - player.endX, y[i] - player.endY, z[i] - player.endZ);
-        boolean stopped = isCaught(i)
-                ? walls.pullAround(point, fromX, fromZ, x[i - COLS] - player.endX, z[i - COLS] - player.endZ, ROOM)
-                : walls.stop(point, fromX, fromZ, ROOM);
-        if (!stopped) {
+        if (goesWithShoulders(i)) {
+            leaveWithShoulders(i);
+            return;
+        }
+        if (!walls.stop(point, cameFromX[i] - player.endX, cameFromZ[i] - player.endZ, ROOM)) {
             return;
         }
         float dx = x[i] - player.endX - point.x, dz = z[i] - player.endZ - point.z, size = Mth.sqrt(dx * dx + dz * dz);
@@ -96,13 +151,24 @@ final class WallContact {
         z[i] = point.z + player.endZ;
     }
 
+    /** What hangs from shoulders in a wall comes out of it row by row, or all of it would hang in there. */
+    private void leaveWithShoulders(int i) {
+        int above = i - COLS;
+        leader.set(x[above] - player.endX, y[above] - player.endY, z[above] - player.endZ);
+        float room = LEAVING * point.distance(leader) - walls.depthOf(leader);
+        if (walls.stop(point, point.x, point.z, Math.min(room, ROOM))) {
+            x[i] = point.x + player.endX;
+            z[i] = point.z + player.endZ;
+        }
+    }
+
     /** A post fits between two vertices, and would catch the cloth there. */
     void stopEdges() {
         if (!walls.present()) {
             return;
         }
         for (int i = BELOW_SHOULDERS; i < COUNT; i++) {
-            if (!walls.isNear(x[i] - player.endX, z[i] - player.endZ, NEAR)) {
+            if (!walls.isNear(x[i] - player.endX, z[i] - player.endZ, NEAR) || goesWithShoulders(i)) {
                 continue;
             }
             if (i % COLS < COLS - 1) {
@@ -116,38 +182,11 @@ final class WallContact {
 
     private void stopBetween(int a, int b) {
         float middleX = 0.5f * (x[a] + x[b]) - player.endX, middleZ = 0.5f * (z[a] + z[b]) - player.endZ;
-        float fromX = 0.5f * (grid.fromX[a] + grid.fromX[b]) - player.endX, fromZ = 0.5f * (grid.fromZ[a] + grid.fromZ[b]) - player.endZ;
+        float fromX = 0.5f * (cameFromX[a] + cameFromX[b]) - player.endX, fromZ = 0.5f * (cameFromZ[a] + cameFromZ[b]) - player.endZ;
         point.set(middleX, 0.5f * (y[a] + y[b]) - player.endY, middleZ);
         if (walls.stop(point, fromX, fromZ, 0.5f * ROOM)) {
             grid.shift(a, point.x - middleX, 0f, point.z - middleZ);
             grid.shift(b, point.x - middleX, 0f, point.z - middleZ);
-        }
-    }
-
-    /** Cloth that comes off a wall is under tension, but too heavy to be jerked away at once. */
-    void limitSpeed(float dt, int steps) {
-        if (!walls.present()) {
-            return;
-        }
-        float longestWay = (FASTEST_DRAG + DRAG_BY_PLAYER * player.speed()) * dt / steps;
-        for (int i = BELOW_SHOULDERS; i < COUNT; i++) {
-            float dx = x[i] - grid.fromX[i], dy = y[i] - grid.fromY[i], dz = z[i] - grid.fromZ[i];
-            float way = ClothMath.atMost(longestWay, dx, dy, dz);
-            if (way < 1f) {
-                x[i] = grid.fromX[i] + dx * way;
-                y[i] = grid.fromY[i] + dy * way;
-                z[i] = grid.fromZ[i] + dz * way;
-            }
-        }
-    }
-
-    /** Cloth that was neither at a wall nor in the player during the last step is free again. */
-    void releasePressed() {
-        for (int i = 0; i < COUNT; i++) {
-            if (!pressed[i]) {
-                pressedX[i] = pressedZ[i] = 0f;
-            }
-            pressed[i] = false;
         }
     }
 

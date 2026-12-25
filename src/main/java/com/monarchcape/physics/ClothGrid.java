@@ -16,8 +16,8 @@ final class ClothGrid {
 
     final float[] x = new float[COUNT], y = new float[COUNT], z = new float[COUNT];
     final float[] fromX = new float[COUNT], fromY = new float[COUNT], fromZ = new float[COUNT];
+    /** Normals, only as up to date as the last {@link #updateNormals}. */
     final float[] nx = new float[COUNT], ny = new float[COUNT], nz = new float[COUNT];
-    final float[] fromNx = new float[COUNT], fromNy = new float[COUNT], fromNz = new float[COUNT];
     /** The shape after this frame and after the one before. */
     final float[] shapeX = new float[COUNT], shapeY = new float[COUNT], shapeZ = new float[COUNT];
     final float[] lastShapeX = new float[COUNT], lastShapeY = new float[COUNT], lastShapeZ = new float[COUNT];
@@ -38,9 +38,6 @@ final class ClothGrid {
         System.arraycopy(x, 0, fromX, 0, COUNT);
         System.arraycopy(y, 0, fromY, 0, COUNT);
         System.arraycopy(z, 0, fromZ, 0, COUNT);
-        System.arraycopy(nx, 0, fromNx, 0, COUNT);
-        System.arraycopy(ny, 0, fromNy, 0, COUNT);
-        System.arraycopy(nz, 0, fromNz, 0, COUNT);
     }
 
     void rememberShape() {
@@ -84,7 +81,7 @@ final class ClothGrid {
 
     /** Distance between two vertices of the shape. */
     float shapeDistance(int a, int b) {
-        return Mth.sqrt(Mth.square(shapeX[a] - shapeX[b]) + Mth.square(shapeY[a] - shapeY[b]) + Mth.square(shapeZ[a] - shapeZ[b]));
+        return ClothMath.distance(shapeX, shapeY, shapeZ, a, b);
     }
 
     // Neighbours of a vertex, or the vertex itself at the edge

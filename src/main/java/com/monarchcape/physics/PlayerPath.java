@@ -36,10 +36,6 @@ final class PlayerPath {
         speedZ = (endZ - startZ) / dt;
     }
 
-    float speed() {
-        return Mth.sqrt(speedX * speedX + speedY * speedY + speedZ * speedZ);
-    }
-
     /** Moves on to a step, given as the parts of the frame at which it begins and ends. */
     void moveTo(float before, float after) {
         x = Mth.lerp(after, startX, endX);

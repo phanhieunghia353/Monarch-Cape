@@ -1,147 +1,100 @@
 package com.monarchcape.render;
 
-import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.blaze3d.vertex.VertexConsumer;
-import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import com.monarchcape.physics.CapeSimulation;
-import net.minecraft.client.renderer.texture.OverlayTexture;
-import net.minecraft.util.Mth;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
+import com.monarchcape.physics.CapeAnimator;
 import org.joml.Matrix3f;
-import org.joml.Matrix4f;
-import org.joml.Vector3f;
 
 /**
- * A copy of the cloth in model space for one submitted frame. Geometry is drawn after the frame has been submitted, when
- * the simulation may already have moved on, so the mesh must not share arrays with it.
+ * The cape of one player on the graphics card. It is written once per displayed frame, relative to the player, and all
+ * passes of that frame draw the same copy.
  */
-final class CapeMesh {
-    private static final float HALF_THICKNESS = 0.009f;
-    /** Which corners of a cell to send, in order. */
-    private static final int[] AS_QUAD = {0, 1, 2, 3};
-    /** Both triangles end in the same corner: some shader packs take the normal of a whole triangle from its last one. */
-    private static final int[] AS_TRIANGLES = {1, 2, 0, 2, 3, 0};
+final class CapeMesh implements AutoCloseable {
+    /** The graphics card may still be reading the copies of the last frames. */
+    private static final int COPIES = 3;
+    private static final float SAME = 1.0e-4f;
 
-    private final int cols;
-    private final int rows;
-    private final int[] cornerOrder;
+    private final GpuBuffer[] copies = new GpuBuffer[COPIES];
+    private int current;
+    private CapeVertices vertices;
+    private MeshIndices indices;
 
-    private final float[] x;
-    private final float[] y;
-    private final float[] z;
-    private final float[] nx;
-    private final float[] ny;
-    private final float[] nz;
+    private int frame = -1, step = -1;
+    private int detail;
+    private CapeVertices.Look look;
+    private final Matrix3f toView = new Matrix3f();
+    private int ticksSinceUse;
 
-    /** @param detail how many parts to split each cell of the cloth into, along both sides */
-    CapeMesh(CapeSimulation sim, Matrix4f toModel, PrimitiveTopology topology, int detail) {
-        cols = (CapeSimulation.COLS - 1) * detail + 1;
-        rows = (CapeSimulation.ROWS - 1) * detail + 1;
-        cornerOrder = topology == PrimitiveTopology.TRIANGLES ? AS_TRIANGLES : AS_QUAD;
-        x = new float[cols * rows];
-        y = new float[cols * rows];
-        z = new float[cols * rows];
-        nx = new float[cols * rows];
-        ny = new float[cols * rows];
-        nz = new float[cols * rows];
+    /**
+     * Brings the mesh up to date, unless it already is.
+     *
+     * @param newToView turns and scales the cape from the world's axes to those it is lit in
+     */
+    void update(CapeAnimator cape, Matrix3f newToView, VertexFormat format, CapeVertices.Look newLook, int newDetail) {
+        ticksSinceUse = 0;
+        boolean sameFrame = cape.frame() == frame;
+        boolean sameView = newToView.equals(toView, SAME);
+        // The passes of a frame may see the cape from different distances, but share its mesh
+        boolean fits = vertices != null && vertices.layout().format().equals(format) && (detail == newDetail || sameFrame);
+        boolean sameLook = fits && newLook.equals(look);
+        if (sameFrame && sameView && sameLook) {
+            return;
+        }
+        if (!fits) {
+            allocate(format, newDetail);
+        }
+        if (!sameLook) {
+            look = newLook;
+            vertices.writeLook(look);
+        }
+        toView.set(newToView);
+        if (!fits || !sameView || cape.step() != step) { // Between two steps the light on the cape hardly changes
+            vertices.writeShading(cape.shown, toView);
+        }
+        vertices.writePlaces(cape.shown, toView);
+        frame = cape.frame();
+        step = cape.step();
+        upload();
+    }
 
-        Matrix3f normalToModel = toModel.normal(new Matrix3f());
-        Vector3f v = new Vector3f();
-        for (int row = 0; row < rows; row++) {
-            int r = Math.min(row / detail, CapeSimulation.ROWS - 2);
-            float down = (float) row / detail - r;
-            for (int col = 0; col < cols; col++) {
-                int c = Math.min(col / detail, CapeSimulation.COLS - 2);
-                float across = (float) col / detail - c;
-                int cell = CapeSimulation.idx(c, r);
-                int i = row * cols + col;
-
-                sample(sim.rx, sim.ry, sim.rz, cell, across, down, v);
-                toModel.transformPosition(v);
-                x[i] = v.x;
-                y[i] = v.y;
-                z[i] = v.z;
-
-                sample(sim.nx, sim.ny, sim.nz, cell, across, down, v);
-                normalToModel.transform(v);
-                float length = v.length();
-                if (length > 1.0e-5f) {
-                    v.div(length);
-                } else {
-                    v.set(0.0f, 0.0f, 1.0f);
-                }
-                nx[i] = v.x;
-                ny[i] = v.y;
-                nz[i] = v.z;
-            }
+    private void allocate(VertexFormat format, int newDetail) {
+        close();
+        detail = newDetail;
+        SurfaceRefiner refiner = SurfaceRefiner.of(detail);
+        indices = MeshIndices.of(refiner);
+        vertices = new CapeVertices(VertexLayout.of(format), refiner);
+        for (int k = 0; k < COPIES; k++) {
+            copies[k] = RenderSystem.getDevice().createBuffer(() -> "Monarch Cape", GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST, vertices.bytes().capacity());
         }
     }
 
-    private static void sample(float[] xs, float[] ys, float[] zs, int cell, float across, float down, Vector3f out) {
-        out.set(sample(xs, cell, across, down), sample(ys, cell, across, down), sample(zs, cell, across, down));
+    private void upload() {
+        current = (current + 1) % COPIES;
+        RenderSystem.getDevice().createCommandEncoder().writeToBuffer(copies[current].slice(), vertices.bytes());
     }
 
-    private static float sample(float[] values, int cell, float across, float down) {
-        int below = cell + CapeSimulation.COLS;
-        return Mth.lerp(down,
-                Mth.lerp(across, values[cell], values[cell + 1]),
-                Mth.lerp(across, values[below], values[below + 1]));
+    MeshIndices indices() {
+        return indices;
     }
 
-    /** Draws the outer side, plus the rim that closes the gap between both sides. */
-    void drawOuter(PoseStack.Pose pose, VertexConsumer consumer, int color, int rimColor, int light) {
-        for (int r = 0; r < rows - 1; r++) {
-            for (int c = 0; c < cols - 1; c++) {
-                for (int corner : cornerOrder) {
-                    int col = corner == 1 || corner == 2 ? c + 1 : c;
-                    int row = corner >= 2 ? r + 1 : r;
-                    vertex(pose, consumer, col, row, u(col), HALF_THICKNESS, 1.0f, color, light);
-                }
-            }
-            rim(pose, consumer, 0, r, 0, r + 1, rimColor, light);
-            rim(pose, consumer, cols - 1, r + 1, cols - 1, r, rimColor, light);
+    GpuBuffer buffer() {
+        return copies[current];
+    }
+
+    int countTick() {
+        return ++ticksSinceUse;
+    }
+
+    @Override
+    public void close() {
+        if (vertices == null) {
+            return;
         }
-        for (int c = 0; c < cols - 1; c++) {
-            rim(pose, consumer, c, rows - 1, c + 1, rows - 1, rimColor, light);
+        vertices.close();
+        vertices = null;
+        for (GpuBuffer copy : copies) {
+            copy.close();
         }
-    }
-
-    /** Draws the inner side with opposite winding and a mirrored texture. */
-    void drawInner(PoseStack.Pose pose, VertexConsumer consumer, int color, int light) {
-        for (int r = 0; r < rows - 1; r++) {
-            for (int c = 0; c < cols - 1; c++) {
-                for (int corner : cornerOrder) {
-                    int col = corner >= 2 ? c + 1 : c;
-                    int row = corner == 1 || corner == 2 ? r + 1 : r;
-                    vertex(pose, consumer, col, row, 1.0f - u(col), -HALF_THICKNESS, -1.0f, color, light);
-                }
-            }
-        }
-    }
-
-    private void rim(PoseStack.Pose pose, VertexConsumer consumer, int c0, int r0, int c1, int r1, int color, int light) {
-        for (int corner : cornerOrder) {
-            int col = corner >= 2 ? c1 : c0;
-            int row = corner >= 2 ? r1 : r0;
-            float offset = corner == 1 || corner == 2 ? -HALF_THICKNESS : HALF_THICKNESS;
-            vertex(pose, consumer, col, row, u(col), offset, 1.0f, color, light);
-        }
-    }
-
-    private void vertex(
-            PoseStack.Pose pose, VertexConsumer consumer,
-            int col, int row, float u, float offset, float normalSign,
-            int color, int light
-    ) {
-        int i = row * cols + col;
-        consumer.addVertex(pose, x[i] + nx[i] * offset, y[i] + ny[i] * offset, z[i] + nz[i] * offset)
-                .setColor(color)
-                .setUv(u, (float) row / (rows - 1))
-                .setOverlay(OverlayTexture.NO_OVERLAY)
-                .setLight(light)
-                .setNormal(pose, nx[i] * normalSign, ny[i] * normalSign, nz[i] * normalSign);
-    }
-
-    private float u(int col) {
-        return (float) col / (cols - 1);
     }
 }

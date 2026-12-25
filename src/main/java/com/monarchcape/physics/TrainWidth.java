@@ -51,6 +51,7 @@ final class TrainWidth {
     private final float[] wrapped = new float[LINKS + 1];
     private final float[] squeezed = new float[LINKS + 1];
     private final float[] narrowed = new float[LINKS + 1];
+    private float scaleWidth = 1f;
 
     TrainWidth(TrainLinks links) {
         this.links = links;
@@ -60,12 +61,13 @@ final class TrainWidth {
         Arrays.fill(spread, 0f);
         for (int side = RIGHT; side <= LEFT; side++) {
             Arrays.fill(taper[side], 1f);
-            Arrays.fill(room[side], WIDEST_SIDE);
+            Arrays.fill(room[side], WIDEST_SIDE * scaleWidth);
         }
     }
 
     /** Works out how wide the spread out cape is: a cone from the shoulders to the hem of the flying one. */
-    void measure() {
+    void measure(float scaleWidth) {
+        this.scaleWidth = scaleWidth;
         for (int i = 0; i <= LINKS; i++) {
             int joint = links.jointBeyond(i);
             float open = Mth.lerp((float) i / LINKS, longWidth(0), widthOf(CapeRigs.SKY, JOINTS - 1));
@@ -82,7 +84,7 @@ final class TrainWidth {
     }
 
     private float longWidthAt(int i) {
-        return acrossJoints(i, longWidth(jointBefore(i)), longWidth(jointBefore(i) + 1));
+        return scaleWidth * acrossJoints(i, longWidth(jointBefore(i)), longWidth(jointBefore(i) + 1));
     }
 
     private int jointBefore(int i) {
@@ -98,9 +100,9 @@ final class TrainWidth {
      *
      * @param widths distance between both sides at each joint
      */
-    void spreadLike(float[] widths, float scaleWidth) {
+    void spreadLike(float[] widths) {
         for (int i = 1; i <= LINKS; i++) {
-            float narrow = longWidthAt(i) * scaleWidth;
+            float narrow = longWidthAt(i);
             float wide = acrossJoints(i, widths[jointBefore(i)], widths[jointBefore(i) + 1]) / narrow;
             spread[i] = Mth.clamp((wide - 1f) / Math.max(EPSILON, widest[i] - 1f), 0f, 1f);
         }
@@ -136,14 +138,15 @@ final class TrainWidth {
 
     /** How far each side gets before there is a wall. It opens again in its own time. */
     void findRoom(WallCollider walls, float playerX, float playerY, float playerZ, float dt) {
+        float widestSide = WIDEST_SIDE * scaleWidth;
         for (int i = 0; i <= LINKS; i++) {
             float cos = Mth.cos(links.facing[i]), sin = Mth.sin(links.facing[i]);
-            float fromX = links.x[i] - playerX, height = links.y[i] - playerY + GroundTrain.LAYER_HEIGHT, fromZ = links.z[i] - playerZ;
+            float fromX = links.x[i] - playerX, height = links.y[i] - playerY + GroundTrain.ABOVE_FLOOR, fromZ = links.z[i] - playerZ;
             for (int side = RIGHT; side <= LEFT; side++) {
-                float sign = side == RIGHT ? -1f : 1f, free = WIDEST_SIDE;
+                float sign = side == RIGHT ? -1f : 1f, free = widestSide;
                 if (walls.present()) {
                     free = 0f;
-                    while (free < WIDEST_SIDE && !walls.isInside(fromX + sign * cos * free, height, fromZ + sign * sin * free)) {
+                    while (free < widestSide && !walls.isInside(fromX + sign * cos * free, height, fromZ + sign * sin * free)) {
                         free += 0.08f;
                     }
                     free = Math.max(LEAST_ROOM, free - 0.12f);
@@ -192,6 +195,11 @@ final class TrainWidth {
         }
         int before = Math.max(1, i - 1), after = Math.min(LINKS, i + 1);
         return 1f + 0.25f * (spread[before] * (widest[before] - 1f) + 2f * spread[i] * (widest[i] - 1f) + spread[after] * (widest[after] - 1f));
+    }
+
+    /** How far the cape reaches to a side of a node: positive to the player's left, negative to their right. */
+    float edgeAt(int i, int side) {
+        return side < 0 ? -half[i] * taper[RIGHT][i] : half[i] * taper[LEFT][i];
     }
 
     // The same values between two nodes

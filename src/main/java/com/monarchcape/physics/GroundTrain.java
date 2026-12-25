@@ -26,10 +26,13 @@ import static com.monarchcape.physics.TrainLinks.wrap;
 final class GroundTrain {
     /** Links it takes from the collar down to the heels. */
     static final int LINKS_TO_HEELS = 3;
-    static final float LAYER_HEIGHT = 0.07f;
+    /** Height above the nodes at which the cloth meets walls. */
+    static final float ABOVE_FLOOR = 0.07f;
 
     /** Radius of the tightest turn. */
     private static final float TIGHTEST_TURN = 0.62f;
+    /** Most that a link can turn, in radians. A long cape has long links and so turns in wider curves, or it would lie in corners. */
+    private static final float MOST_BEND = 0.48f;
     /** Beyond this turn, in radians, the train is wound around the player and gets dragged along. */
     private static final float MAX_WINDING = 200f * Mth.DEG_TO_RAD;
     /** Hanging links whose weight halves how fast the cape unwinds. */
@@ -75,12 +78,17 @@ final class GroundTrain {
     private static final float LIFTED_SLOPE = 0.5f;
     private static final float HANGING_SLOPE = 0.95f;
     private static final float SECONDS_TO_HANG = 1.1f;
+    /** Distance up to which cloth that lies on a slope stays where it is. Without that it would never come to rest there. */
+    private static final float STICKING = 0.03f;
+    /** Height above the ground up to which there is hardly any wind. Cloth lower than this sinks onto it, whatever is up there. */
+    private static final float SHELTERED = 1.5f;
     private static final float FALL_RATE = 16f;
     private static final float RISE_RATE = 45f;
     /** Height below which a node counts as partly on the ground. */
     private static final float OFF_GROUND = 0.12f;
     /** Height the sides lose per block away from the middle where only the middle is held up. */
     private static final float SIDE_SLOPE = 1.3f;
+    private static final int SAMPLES_TO_SIDE = 2;
 
     private static final float TUG_RATE = 40f;
     /** Length of cloth that is tugged fully. The effect ends at twice this length. */
@@ -91,6 +99,8 @@ final class GroundTrain {
     private static final float WALL_ROOM_AT_BACK = 0.1f;
     private static final float WALL_ROOM_PER_LINK = 0.05f;
     private static final float WALL_ROOM = 0.35f;
+    /** Each of them takes a node around one corner of a wall. */
+    private static final int MOST_PULLS = 3;
 
     interface Ground {
         /** Height of the ground, or negative infinity over a deep pit. */
@@ -114,6 +124,8 @@ final class GroundTrain {
     private final float[] slack = new float[LINKS + 1];
     /** How many links hang down beyond each node. */
     private final float[] anchor = new float[LINKS + 1];
+    /** Height at which each node is held by the cloth beyond it or beside it that lies on something. */
+    private final float[] held = new float[LINKS + 1];
 
     private float playerX, playerY, playerZ;
     private float lastX, lastZ;
@@ -139,6 +151,7 @@ final class GroundTrain {
 
     private final Vector3f spot = new Vector3f();
     private final Vector3f base = new Vector3f();
+    private final Vector3f cameFrom = new Vector3f(), leader = new Vector3f();
 
     GroundTrain(Ground ground, WallCollider walls) {
         this.ground = ground;
@@ -146,8 +159,8 @@ final class GroundTrain {
     }
 
     /** Lays the train out straight behind the player. */
-    void reset(float playerX, float playerY, float playerZ, float bodyYaw, float scaleLength) {
-        measure(scaleLength);
+    void reset(float playerX, float playerY, float playerZ, float bodyYaw, float scaleWidth, float scaleLength) {
+        measure(scaleWidth, scaleLength);
         moveTo(playerX, playerY, playerZ);
         float yaw = bodyYaw * Mth.DEG_TO_RAD;
         tug = activity = landing = 0f;
@@ -174,9 +187,9 @@ final class GroundTrain {
         fold.straightenFacing();
     }
 
-    private void measure(float scaleLength) {
+    private void measure(float scaleWidth, float scaleLength) {
         links.measure(scaleLength);
-        width.measure();
+        width.measure(scaleWidth);
     }
 
     private void moveTo(float playerX, float playerY, float playerZ) {
@@ -200,9 +213,9 @@ final class GroundTrain {
      * @param side        0 if it passed under the feet, so that the player now stands on it, or else the side it is on: 1 to
      *                    their right, -1 to their left
      */
-    void land(Vector3f[] joints, float[] widths, float scaleWidth, boolean innerSideUp, float side) {
+    void land(Vector3f[] joints, float[] widths, boolean innerSideUp, float side) {
         landing = 1f;
-        width.spreadLike(widths, scaleWidth);
+        width.spreadLike(widths);
         links.beside = innerSideUp && side != 0f;
         links.besideSign = side < 0f ? -1f : 1f;
         for (int i = 1; i <= LINKS; i++) {
@@ -244,7 +257,7 @@ final class GroundTrain {
         turn = Math.abs(turn) > Mth.HALF_PI ? 0f : turn;
         // Cloth that stands upright in the air has no direction of its own and falls the way the part below it lies
         turn *= smooth(Mth.sqrt(leanX * leanX + leanZ * leanZ) / links.jointDistance(j) / LEANING - 0.5f);
-        float sharpest = links.linkLength / TIGHTEST_TURN;
+        float sharpest = sharpestBend();
         bend[i] = Mth.clamp(turn, -sharpest, sharpest);
         heading[i] = heading[i - 1] + bend[i];
 
@@ -256,8 +269,8 @@ final class GroundTrain {
         airborne[i] = Mth.clamp((Mth.lerp(t, from.y, to.y) - playerY - 0.1f) / 0.3f, 0f, 1f);
     }
 
-    void step(float playerX, float playerY, float playerZ, float bodyYaw, float scaleLength, HeavyWind wind, float dt) {
-        measure(scaleLength);
+    void step(float playerX, float playerY, float playerZ, float bodyYaw, float scaleWidth, float scaleLength, HeavyWind wind, float dt) {
+        measure(scaleWidth, scaleLength);
         moveTo(playerX, playerY, playerZ);
         followShoulders(heading[0] + wrap(bodyYaw * Mth.DEG_TO_RAD - heading[0]), dt);
         feelAir(wind);
@@ -274,6 +287,7 @@ final class GroundTrain {
         }
         footLink = links.beside ? links.firstUnder : findFootLink();
         findAnchors();
+        findHeld();
         for (int i = 1; i <= LINKS; i++) {
             if (links.beside && i < links.firstUnder + LINKS_PAST_PLAYER) {
                 leadPastPlayer(i, dt);
@@ -368,6 +382,28 @@ final class GroundTrain {
         }
     }
 
+    /**
+     * Cloth that lies on something high holds up the cloth it is joined to. Without that only the part above a post would be up
+     * there, and the part between it and the player would lead through the post.
+     */
+    private void findHeld() {
+        float beyond = Float.NEGATIVE_INFINITY;
+        for (int i = LINKS; i >= 1; i--) {
+            held[i] = Math.max(beyond, heldAtSides(i));
+            float height = Math.max(held[i], ground.heightAt(x[i], z[i]) + restingHeight(i));
+            beyond = height - HANGING_SLOPE * links.clothLength(i);
+        }
+    }
+
+    private float heldAtSides(int i) {
+        float sin = Mth.sin(links.facing[i]), cos = Mth.cos(links.facing[i]), highest = Float.NEGATIVE_INFINITY;
+        for (int k = -SAMPLES_TO_SIDE; k <= SAMPLES_TO_SIDE; k++) {
+            float across = width.edgeAt(i, k) * Math.abs(k) / SAMPLES_TO_SIDE;
+            highest = Math.max(highest, ground.heightAt(x[i] + cos * across, z[i] + sin * across) - SIDE_SLOPE * Math.abs(across));
+        }
+        return highest + restingHeight(i);
+    }
+
     /** Whether the player stands on their cape. */
     boolean isStoodOn() {
         return footLink > 0 && !links.beside;
@@ -451,7 +487,7 @@ final class GroundTrain {
         spin[i] = 0f;
 
         float floor = ground.heightAt(x[i], z[i]) + restingHeight(i);
-        sink(i, y[i - 1] - floor, HANGING_SLOPE * links.clothLength(i), dt);
+        sink(i, y[i - 1] - Math.max(floor, held[i]), HANGING_SLOPE * links.clothLength(i), dt);
         length[i] = Math.min(distance, links.linkLength);
         hanging[i] = Math.max(0f, hanging[i] - 4f * dt);
         airborne[i] = Mth.clamp((y[i] - floor) / OFF_GROUND, 0f, 1f);
@@ -489,7 +525,8 @@ final class GroundTrain {
         boolean hangs = hangsAtHeels(i);
         float distance = measureBend(i, hangs);
         // Seen from above a link that hangs down is only a dot, so it keeps the direction of the cloth it hangs from
-        float steep = hangs ? Mth.clamp(1.5f - distance / (0.6f * links.linkLength), 0f, 1f) : links.steepness(i);
+        float dot = Mth.clamp(1.5f - distance / (0.6f * links.linkLength), 0f, 1f);
+        float steep = hangs ? dot : Math.max(links.steepness(i), dot * airborne[i]);
         bend[i] *= 1f - steep;
 
         float torque = torque(i);
@@ -542,9 +579,13 @@ final class GroundTrain {
         return Math.signum(off) * (size < Mth.HALF_PI ? Math.abs(Mth.sin(off)) : Math.max(0.35f, Mth.sin(Math.min(size, Mth.PI))));
     }
 
+    private float sharpestBend() {
+        return Math.min(MOST_BEND, links.linkLength / TIGHTEST_TURN);
+    }
+
     /** Takes out what is bent too sharply or wound too far around the player. */
     private void limitBend(int i, float unbend, float dt) {
-        float sharpest = links.linkLength / TIGHTEST_TURN;
+        float sharpest = sharpestBend();
         float tooSharp = bend[i] - Mth.clamp(bend[i], -sharpest, sharpest);
         float anchored = anchor[i] / (anchor[i] + LINKS_THAT_ANCHOR);
         bend[i] -= tooSharp * unbend * (1f - anchored);
@@ -566,26 +607,43 @@ final class GroundTrain {
         float flat = Mth.clamp(distance, shortest, links.linkLength);
 
         float floor = ground.heightAt(x[i - 1] + sin * flat, z[i - 1] - cos * flat) + restingHeight(i) + hoverAt(i);
-        float rise = floor - y[i - 1], climbs = HANGING_SLOPE * cloth;
+        float lowest = Math.max(floor, held[i]), rise = lowest - y[i - 1], climbs = HANGING_SLOPE * cloth;
         if (rise > climbs) { // Up along the side of a block, not into it
             flat *= climbs / rise;
         }
-        float slope = hangs ? HANGING_SLOPE : Math.min(streamingSlope, Mth.lerp(hanging[i] * hanging[i], LIFTED_SLOPE, HANGING_SLOPE));
+        float slope = hangs ? HANGING_SLOPE : Math.min(streamingSlopeAt(y[i] - lowest), Mth.lerp(hanging[i] * hanging[i], LIFTED_SLOPE, HANGING_SLOPE));
         float steepest = slope * cloth;
         if (slope >= 0f) {
             float stretched = Mth.sqrt(Math.max(0f, cloth * cloth - flat * flat));
             steepest = Math.max(links.sculptedDrop(i) * (1f - 0.75f * carried), Math.max(steepest, stretched));
         }
-        sink(i, y[i - 1] - floor, Math.min(steepest, climbs), dt);
+        float height = y[i];
+        sink(i, y[i - 1] - lowest, Math.min(steepest, climbs), dt);
         float reach = Mth.sqrt(Math.max(0f, cloth * cloth - drop[i] * drop[i]));
         length[i] = hangs ? Math.min(flat, reach) : Mth.lerp(steep, Math.min(flat, reach), reach);
 
-        x[i] = x[i - 1] + sin * length[i];
-        z[i] = z[i - 1] - cos * length[i];
+        spot.set(x[i - 1] + sin * length[i], y[i], z[i - 1] - cos * length[i]);
+        y[i] = height;
+        follow(i, STICKING * Math.min(1f, 2f * Math.abs(drop[i]) / cloth));
         boolean held = y[i] <= floor + 0.03f;
         hanging[i] = Mth.clamp(hanging[i] + (held ? -4f : 1f / SECONDS_TO_HANG) * dt, 0f, 1f);
         airborne[i] = Mth.clamp((y[i] - floor + hover) / OFF_GROUND, 0f, 1f);
         slack[i] = slackOf(i);
+    }
+
+    /** Moves a node to {@link #spot}. Friction holds it back: it only follows when it is drawn further than some distance. */
+    private void follow(int i, float distance) {
+        float dx = spot.x - x[i], dy = spot.y - y[i], dz = spot.z - z[i];
+        float share = 1f - ClothMath.atMost(distance, dx, dy, dz);
+        x[i] += dx * share;
+        y[i] += dy * share;
+        z[i] += dz * share;
+    }
+
+    /** How steeply the wind lets cloth hang that is this high above the ground. Air that comes from below still lifts it. */
+    private float streamingSlopeAt(float height) {
+        float calm = (1f - smooth(height / SHELTERED)) * smooth(streamingSlope / 0.2f);
+        return Mth.lerp(calm, streamingSlope, 1f);
     }
 
     private float hoverAt(int i) {
@@ -597,21 +655,15 @@ final class GroundTrain {
         if (!walls.present()) {
             return;
         }
-        spot.set(x[i] - playerX, y[i] - playerY + LAYER_HEIGHT, z[i] - playerZ);
+        spot.set(x[i] - playerX, y[i] - playerY + ABOVE_FLOOR, z[i] - playerZ);
         if (!walls.stop(spot, links.lastX[i] - playerX, links.lastZ[i] - playerZ, wallRoom(i))) {
             return;
         }
-        // Pulled on by the one before it, it slides along the wall until the link is no longer than it can be
-        for (int pulls = 0; pulls < 6; pulls++) {
-            float dx = spot.x + playerX - x[i - 1], dz = spot.z + playerZ - z[i - 1];
-            float excess = 1f - links.linkLength / Math.max(EPSILON, Mth.sqrt(dx * dx + dz * dz));
-            if (excess < 0.01f) {
-                break;
-            }
-            float fromX = spot.x, fromZ = spot.z;
-            spot.x -= dx * excess;
-            spot.z -= dz * excess;
-            walls.pullAround(spot, fromX, fromZ, x[i - 1] - playerX, z[i - 1] - playerZ, wallRoom(i - 1));
+        // Pulled on by the one before it, it comes along until the link is no longer than it can be
+        cameFrom.set(spot);
+        leader.set(x[i - 1] - playerX, spot.y, z[i - 1] - playerZ);
+        for (int pulls = 0; pulls < MOST_PULLS && walls.drawAfter(spot, cameFrom, leader, links.linkLength, wallRoom(i - 1)); pulls++) {
+            walls.stop(spot, cameFrom.x, cameFrom.z, wallRoom(i - 1));
         }
         x[i] = spot.x + playerX;
         z[i] = spot.z + playerZ;
@@ -768,23 +820,5 @@ final class GroundTrain {
         int i = Mth.clamp(Mth.floor(position), 0, LINKS - 1);
         float turn = Math.abs(links.curvature(i, Mth.clamp(position - i, 0f, 1f), 3f)) * TIGHTEST_TURN;
         return Mth.clamp(turn, 0f, 1f);
-    }
-
-    /** Height of the cloth at a distance behind the player where it lies on top of a later part of the train. */
-    float stackedHeightAt(float behind) {
-        float position = Mth.clamp(links.positionOf(behind), 0f, LINKS - 0.001f);
-        int i = Mth.floor(position);
-        float t = position - i;
-        float px = Mth.lerp(t, x[i], x[i + 1]), pz = Mth.lerp(t, z[i], z[i + 1]);
-        float covered = 0f;
-        for (int k = 1; k <= LINKS; k++) {
-            // Neighbouring parts are close as well, so count them in only gradually
-            float apart = Mth.clamp((k - position) * links.linkLength - 1.5f, 0f, 1f);
-            if (apart > 0f) {
-                float distance = Mth.sqrt(Mth.square(x[k] - px) + Mth.square(z[k] - pz));
-                covered = Math.max(covered, apart * Mth.clamp(2f - distance / 0.9f, 0f, 1f));
-            }
-        }
-        return covered * LAYER_HEIGHT;
     }
 }

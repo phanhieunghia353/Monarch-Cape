@@ -24,6 +24,11 @@ final class ClothMath {
         return square <= most * most ? 1f : most / Mth.sqrt(square);
     }
 
+    /** Distance between two vertices. */
+    static float distance(float[] xs, float[] ys, float[] zs, int a, int b) {
+        return Mth.sqrt(Mth.square(xs[a] - xs[b]) + Mth.square(ys[a] - ys[b]) + Mth.square(zs[a] - zs[b]));
+    }
+
     /** Point of a smooth Catmull-Rom curve through all given points, from 0 at the first to 1 at the last. */
     static void interpolate(Vector3f[] points, float t, Vector3f out) {
         int last = points.length - 1;

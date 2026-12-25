@@ -14,7 +14,7 @@ Client-side only: it works in singleplayer and on any server, and only you can s
   - *In the air:* opens into a wide fan with waves travelling from the shoulders to the hem, and follows your turns, climbs, dives and free falls.
   - *On the ground:* an 8.4-block train follows the path you walked. Turn on the spot and it stays where it lies while the cloth gathers around you.
 - **Collides with the world and with you**
-  - Drapes over steps and ledges, and stops at walls.
+  - Folds over steps and ledges, and stops at walls.
   - Follows your real pose, including swinging arms and legs, crouching and armor.
 - **Live control panel** (`K`)
   - Opens beside the game without pausing it, so you can watch changes in third person.
@@ -54,8 +54,8 @@ Your own textures go in `config/monarch-cape/textures/`. The mod creates three s
 
 ## Known limitations
 
-- Layers of the cape can pass through each other when you spin or turn suddenly.
-- The cape can crumple for a moment when it is wrapped around you and you brush past a wall or pillar.
+- Layers of the cape can pass through each other when you spin or turn suddenly, especially on rough ground.
+- The cape can crumple, or a block can poke through it, when you pass close by a thin wall or pillar.
 - Held items can poke through the cape.
 
 ---

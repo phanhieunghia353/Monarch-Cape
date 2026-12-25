@@ -29,6 +29,8 @@ final class TrainLinks {
     final float[] heading = new float[LINKS + 1];
     /** Direction in which the cloth is drawn, the same as the heading except in a fold. */
     final float[] facing = new float[LINKS + 1];
+    /** How much each link faces another way than the one before it. */
+    final float[] turn = new float[LINKS + 1];
     /** Angle between each link and the one before it. Not wrapped, so that it remembers which way round it went. */
     final float[] bend = new float[LINKS + 1];
     /** Links that run the opposite way under the cape, because the player stands on it. */
@@ -61,9 +63,9 @@ final class TrainLinks {
     /** The chain covers the middle of the sculpted train and takes its height from there. */
     void measure(float scaleLength) {
         float[][] middle = CapeRigs.GROUND[CapeRigs.SPINES / 2];
-        linkLength = (middle[JOINTS - 1][2] * scaleLength - BACK_OFFSET) / LINKS;
+        linkLength = (CapeRigs.behind(middle[JOINTS - 1], scaleLength) - BACK_OFFSET) / LINKS;
         for (int j = 0; j < JOINTS; j++) {
-            spine[j].set(middle[j][0], middle[j][1], middle[j][2] * scaleLength);
+            spine[j].set(middle[j][0], middle[j][1], CapeRigs.behind(middle[j], scaleLength));
         }
         for (int i = 0; i <= LINKS; i++) {
             int joint = jointBeyond(i);
@@ -169,7 +171,7 @@ final class TrainLinks {
         int range = (int) links;
         for (int i = Math.max(1, link + 1 - range); i <= Math.min(LINKS, link + 1 + range); i++) {
             float w = Math.max(0f, 1f - Math.abs(i - link - t) / links);
-            sum += (facing[i] - facing[i - 1]) * w;
+            sum += turn[i] * w;
             weight += w;
         }
         return weight == 0f ? 0f : sum / weight / linkLength;
